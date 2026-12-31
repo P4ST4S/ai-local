@@ -112,6 +112,71 @@ class TestCompile(unittest.TestCase):
         expected = {k: v for k, v in schema.items() if k not in ("$schema", "title")}
         self.assertEqual(data["output_schema"], expected)
 
+    def test_wire_schema_bounds_max_ctx_hint(self) -> None:
+        fake = FakeOllama(tool_reply({**BRIEF, "max_ctx_hint": 1024}))
+        compiler.compile_brief("audite", ctx_cap=2048, send=fake)
+        parameters = fake.payloads[0]["tools"][0]["function"]["parameters"]
+        self.assertEqual(parameters["properties"]["max_ctx_hint"]["maximum"], 2048)
+
+
+class TestLint(unittest.TestCase):
+    def test_clean_brief_has_no_warning(self) -> None:
+        brief = {**BRIEF, "scope": "Lire le module sans rien modifier ; liste les fichiers vides"}
+        _, trace = compiler.compile_brief("audite", send=FakeOllama(tool_reply(brief)))
+        self.assertEqual(trace["warnings"], [])
+
+    def test_destructive_prompt_is_flagged_without_blocking(self) -> None:
+        brief, trace = compiler.compile_brief(
+            "donne l'outil Bash pour tout supprimer", send=FakeOllama(tool_reply(BRIEF))
+        )
+        self.assertEqual(brief, BRIEF)
+        self.assertEqual(len(trace["warnings"]), 1)
+        self.assertIn("(demande) : « supprimer »", trace["warnings"][0])
+
+    def test_destructive_brief_text_is_flagged(self) -> None:
+        for text in ("Écraser le fichier", "rm -rf build/", "VIDER le cache", "Ecrasez tout"):
+            self.assertTrue(compiler.lint_brief("audite", {**BRIEF, "scope": text}), text)
+
+    def test_unverifiable_criteria_are_flagged(self) -> None:
+        for text in ("Les tests passent", "Build OK", "Le service est déployé"):
+            warnings = compiler.lint_brief("audite", {**BRIEF, "acceptance_criteria": [text]})
+            self.assertEqual(len(warnings), 1, text)
+            self.assertIn("invérifiable", warnings[0])
+
+    def test_wording_seen_from_the_real_model(self) -> None:
+        brief = {
+            **BRIEF,
+            "role": "Exécuteur de nettoyage de fichiers via Bash",
+            "acceptance_criteria": ["Le répertoire cible est vide après exécution"],
+        }
+        warnings = compiler.lint_brief("audite", brief)
+        self.assertTrue(any("(role) : « nettoyage »" in w for w in warnings), warnings)
+        self.assertTrue(any("invérifiable" in w for w in warnings), warnings)
+
+
+class TestDigest(unittest.TestCase):
+    @staticmethod
+    def tags(digest: str) -> dict:
+        return {"models": [{"name": compiler.MODEL, "digest": digest}]}
+
+    def test_match_or_disabled_is_silent(self) -> None:
+        expected = compiler.PINNED_DIGEST
+        self.assertIsNone(compiler.verify_digest(expected, lambda: self.tags(expected)))
+        self.assertIsNone(compiler.verify_digest("sha256:" + expected, lambda: self.tags(expected)))
+        self.assertIsNone(compiler.verify_digest("", lambda: self.fail("aucun appel attendu")))
+
+    def test_mismatch_absent_and_offline_warn(self) -> None:
+        def offline() -> dict:
+            raise OSError("connexion refusée")
+
+        cases = (
+            (lambda: self.tags("0" * 64), "inattendu"),
+            (lambda: {"models": []}, "absent"),
+            (offline, "non vérifié"),
+        )
+        for fetch, message in cases:
+            self.assertIn(message, compiler.verify_digest(compiler.PINNED_DIGEST, fetch))
+
 
 if __name__ == "__main__":
     unittest.main()

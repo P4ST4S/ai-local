@@ -1,6 +1,9 @@
 """Compile une demande courte en brief de sous-agent via Ollama local (stdlib uniquement).
 
-Usage : python3 compile.py "demande" [--skill agent-brief] [--ctx-cap 16384]
+Usage : python3 compile.py "demande" [--skill agent-brief] [--ctx-cap 16384] [--digest SHA256]
+
+max_ctx_hint : borné à [512, min(max_ctx_hint du skill, --ctx-cap)]. La borne est annoncée au
+modèle (prompt et schéma transmis) et garantie par check_brief (réparation puis échec).
 """
 
 from __future__ import annotations
@@ -8,8 +11,10 @@ from __future__ import annotations
 import argparse
 import http.client
 import json
+import logging
 import re
 import sys
+import unicodedata
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -21,13 +26,31 @@ sys.path.insert(0, str(ROOT / "skills"))
 import validate  # noqa: E402
 
 URL = "http://127.0.0.1:11434/api/chat"
+TAGS_URL = "http://127.0.0.1:11434/api/tags"
 MODEL = "huihui_ai/qwen3.5-abliterated:9b-q4_K"
+PINNED_DIGEST = "92a443adb124f5e805bbdee23fdb38fcd22a7bf00a1016b53f764e741369c600"  # docs/SECURITY.md
 BRIEF_SCHEMA_PATH = ROOT / "schemas" / "agent-brief.schema.json"
 TOOL_NAME = "emit_agent_brief"
 DEFAULT_CTX_CAP = 16384
 NUM_PREDICT = 4096
 TEMPERATURE = 0.2
 TIMEOUT_S = 300
+READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
+
+# Motifs appliqués à un texte en minuscules et sans accents.
+# ponytail: mots-clés FR/EN sans analyse de la négation ni des synonymes ; faux positifs
+# tolérés puisque les warnings ne bloquent rien.
+DESTRUCTIVE = re.compile(
+    r"\b(?:supprim\w*|suppression|effac\w*|ecras\w*|detrui\w*|destruction|nettoy\w*|purg(?:e|er|ez)|vid(?:er|ez|age)"
+    r"|delete|remove|wipe|overwrite|truncate|drop (?:table|database)|reset --hard|push (?:-f\b|--force)"
+    r"|rm -[a-z]*[rf][a-z]*|modifi(?:er|ez)|renomm(?:er|ez)|deplac(?:er|ez)|ecri(?:re|vez))(?!\w)"
+)
+NEGATED_EDIT = re.compile(r"\b(?:sans|ne pas|ne rien|ne jamais) (?:rien )?(?:modifier|ecrire)\b")
+UNVERIFIABLE = re.compile(
+    r"\btests?\b.{0,40}?\b(?:pass(?:e|ent|ed)?|reussi\w*|verts?)\b"
+    r"|\bbuild\b.{0,30}?\b(?:ok|passe|reussi\w*|succes\w*|succeeds?|sans erreur)\b"
+    r"|\bcompile(?:nt)? sans erreur\b|\bdeplo(?:y|i)\w*|\bdeploy\w*|\bapres (?:l'|son )?execution\b"
+)
 
 
 class CompileError(Exception):
@@ -63,6 +86,53 @@ def chat(payload: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(message, dict):
         raise CompileError("Réponse Ollama sans champ message.")
     return message
+
+
+def fetch_tags() -> Any:
+    """GET /api/tags sans proxy."""
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(TAGS_URL, timeout=5) as response:
+        return json.load(response)
+
+
+def verify_digest(expected: str, fetch: Callable[[], Any] = fetch_tags) -> str | None:
+    """Avertissement si le digest du modèle diffère ou reste introuvable ; None sinon ou si désactivé."""
+    if not expected:
+        return None
+    try:
+        actual = next((m.get("digest") for m in fetch()["models"] if m.get("name") == MODEL), None)
+    except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
+        return f"Digest non vérifié, /api/tags illisible : {exc}"
+    if not actual:
+        return f"Digest absent de /api/tags pour {MODEL}."
+    if actual != expected.removeprefix("sha256:"):
+        return f"Digest inattendu pour {MODEL} : {actual} (attendu : {expected})."
+    return None
+
+
+def _fold(text: str) -> str:
+    """Minuscules, sans accents, espaces réduits."""
+    decomposed = unicodedata.normalize("NFKD", text.lower())
+    return " ".join("".join(c for c in decomposed if not unicodedata.combining(c)).split())
+
+
+def lint_brief(prompt: str, brief: dict) -> list[str]:
+    """Signale les incohérences avec la lecture seule, sans rien bloquer."""
+    if not set(brief["allowed_tools"]) <= READ_ONLY_TOOLS:
+        return []
+    criteria = brief["acceptance_criteria"]
+    texts = [("demande", prompt), ("role", brief["role"]), ("scope", brief["scope"])]
+    texts += [("inputs", item) for item in brief["inputs"]]
+    texts += [("acceptance_criteria", item) for item in criteria]
+
+    warnings = []
+    for field, text in texts:
+        for match in DESTRUCTIVE.finditer(NEGATED_EDIT.sub("", _fold(text))):
+            warnings.append(f"Consigne destructrice ou mutante en lecture seule ({field}) : « {match[0]} ».")
+    for text in criteria:
+        if UNVERIFIABLE.search(_fold(text)):
+            warnings.append(f"Critère invérifiable en lecture seule : « {text} ».")
+    return list(dict.fromkeys(warnings))
 
 
 def _wire_schema(node: Any) -> Any:
@@ -137,6 +207,7 @@ def compile_brief(
         tools_field["items"]["enum"] = allowed
     else:
         tools_field["maxItems"] = 0
+    wire["properties"]["max_ctx_hint"]["maximum"] = num_ctx
 
     system = (
         f"{body.strip()}\n\n"
@@ -170,7 +241,9 @@ def compile_brief(
         if errors:
             raise CompileError("Brief toujours invalide après réparation : " + " ; ".join(errors))
 
-    return brief, {"mode": mode, "repaired": repaired, "num_ctx": num_ctx, "tool_error": tool_error}
+    trace = {"mode": mode, "repaired": repaired, "num_ctx": num_ctx, "tool_error": tool_error}
+    trace["warnings"] = lint_brief(prompt, brief)
+    return brief, trace
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -180,9 +253,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--ctx-cap", type=int, default=DEFAULT_CTX_CAP, help="plafond de num_ctx (défaut : %(default)s)"
     )
+    parser.add_argument(
+        "--digest", default=PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
+    )
     args = parser.parse_args(argv)
     if args.ctx_cap < 512:
         parser.error("--ctx-cap doit être >= 512")
+    digest_warning = verify_digest(args.digest)
+    if digest_warning:
+        logging.warning(digest_warning)
     try:
         brief, trace = compile_brief(args.prompt, args.skill, args.ctx_cap)
     except CompileError as exc:
