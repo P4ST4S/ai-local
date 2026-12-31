@@ -1,6 +1,30 @@
 # ai-local
 
-Compilateur local de briefs de sous-agent (Ollama, bibliothèque standard Python). Sécurité : [docs/SECURITY.md](docs/SECURITY.md).
+Compilateur local de briefs de sous-agent et agent en lecture seule (Ollama, bibliothèque standard Python). Sécurité : [docs/SECURITY.md](docs/SECURITY.md).
+
+## Lancer l'agent
+
+`agent.py` exécute un brief avec trois outils en lecture seule (`Read`, `Grep`, `Glob`, voir `tools_ro.py`), confinés sous `--root`.
+
+```bash
+python3 agent.py --root . "trouve où est lu le digest du modèle"
+python3 agent.py --root . --brief brief.json --num-ctx 8192   # brief déjà relu
+```
+
+`stdout` ne contient que la réponse finale ; `stderr` porte le brief, les warnings et la trace `[agent] {...}`.
+
+| Code | Sens |
+| ---: | --- |
+| 0 | Réponse finale |
+| 1 | Échec (compilation, brief invalide, erreur Ollama, réponse vide) |
+| 2 | Erreur d'usage |
+| 3 | Brief refusé par le lint (défaut) ; `--no-strict-lint` passe outre après relecture |
+| 4 | Arrêt sans réponse : `--max-steps` (défaut 5, plafond 10) ou deux fois le même appel en échec |
+
+- **Contexte** : `num_ctx` = `--num-ctx`, sinon `max_ctx_hint` du brief, plafonné à `--ctx-cap` (16384). Le compilateur propose parfois 2048, trop peu pour plusieurs tours : l'erreur est alors explicite (`truncate: false`), relancer avec `--num-ctx 8192`.
+- **Lint** : un mot de la demande peut être un nom de code (`truncate`, `delete`) et déclencher un faux positif.
+- **Journal** : `logs/agent-<horodatage>.jsonl`, une ligne par appel d'outil et par arrêt. Les arguments (abrégés) sont écrits, les sorties jamais (seulement leur taille).
+- **Limites** : la sandbox borne les chemins, pas le contenu (un `.env` sous `--root` reste lisible). La réponse vient d'un modèle non fiable : vérifier les `fichier:ligne`.
 
 ## Orchestration (Claude Code / agy)
 
@@ -41,7 +65,7 @@ Désactive le raisonnement sur le tool call. Sur cette machine (2 demandes × 2 
 ### Tests (hors ligne)
 
 ```bash
-python3 -m unittest test_compile skills.test_validate && python3 -m unittest discover -s bench
+python3 -m unittest test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
 ```
 
 Les tests de `bench/` passent par `discover` : `python3 -m unittest bench.test_bench` échoue depuis la racine.
