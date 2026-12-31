@@ -26,6 +26,33 @@ python3 agent.py --root . --brief brief.json --num-ctx 8192   # brief déjà rel
 - **Journal** : `logs/agent-<horodatage>.jsonl`, une ligne par appel d'outil et par arrêt. Les arguments (abrégés) sont écrits, les sorties jamais (seulement leur taille).
 - **Limites** : la sandbox borne les chemins, pas le contenu (un `.env` sous `--root` reste lisible). La réponse vient d'un modèle non fiable : vérifier les `fichier:ligne`.
 
+## Harness CLI
+
+`harness.py` est le point d'entrée quotidien : il lance `agent.py` (qui compile le brief via `compile.py`), lit le journal du run et vérifie les citations.
+
+```bash
+python3 harness.py ask "où est vérifié le digest du modèle ?"
+python3 harness.py ask --brief brief.json --root ../projet --max-steps 8
+python3 harness.py ask "..." --no-think --json      # sortie machine (scripts, Claude Code)
+```
+
+Flags : `--root` (défaut `.`), `--brief` (à la place de la demande), `--no-think`, `--strict-lint`, `--num-ctx`, `--max-steps`, `--json`.
+
+Le rapport va sur `stdout` ; le `stderr` de l'agent (brief, warnings, digest) est relayé tel quel. Avec `--json` :
+
+| Champ | Contenu |
+| --- | --- |
+| `status` | `completed`, `forced_final`, `max_steps`, `empty_answer`, `model_error`, `repeated_error`, `lint_refused` ou `error` (arrêt avant la boucle) |
+| `needs_verification` | `true` dès que `status` diffère de `completed` |
+| `turns`, `log` | tours de modèle et journal du run |
+| `answer` | réponse finale (vide en cas d'échec) |
+| `verified_refs`, `unverified_refs` | citations `fichier:ligne` de la réponse, sans effet sur le code de sortie |
+| `warnings`, `error`, `exit_code` | warnings de lint et de digest, cause de l'échec, code d'`agent.py` |
+
+- **Citations** : « vérifiée » veut dire que le fichier existe sous `--root` et que la ligne est dans ses bornes, **pas** que l'affirmation est vraie. Un chemin incomplet (`a.py` pour `src/a.py`), un fichier binaire ou de plus de 1 Mo sort en non vérifié. Seule la forme `chemin:ligne` ou `chemin:début-fin`, sans espace, est reconnue.
+- **`completed`** n'est pas une preuve d'exactitude non plus : la réponse vient d'un modèle non fiable.
+- **Lint** : contrairement à `agent.py`, le harness n'est pas strict par défaut ; les warnings sont signalés et l'agent (lecture seule) s'exécute. `--strict-lint` refuse le brief (code 3).
+
 ## Orchestration (Claude Code / agy)
 
 ### Invocation
@@ -65,7 +92,7 @@ Désactive le raisonnement sur le tool call. Sur cette machine (2 demandes × 2 
 ### Tests (hors ligne)
 
 ```bash
-python3 -m unittest test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
+python3 -m unittest test_harness test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
 ```
 
 Les tests de `bench/` passent par `discover` : `python3 -m unittest bench.test_bench` échoue depuis la racine.
