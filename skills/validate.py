@@ -20,6 +20,7 @@ VALIDATION_KEYWORDS = frozenset(
         "pattern",
         "items",
         "uniqueItems",
+        "minItems",
         "enum",
         "minimum",
         "maximum",
@@ -101,6 +102,11 @@ def validate_schema_definition(schema: object, path: str = "$") -> list[str]:
 
     if "uniqueItems" in schema and not isinstance(schema["uniqueItems"], bool):
         errors.append(f"Le mot-clé {path}.uniqueItems doit être un booléen.")
+
+    if "minItems" in schema:
+        min_items = schema["minItems"]
+        if not isinstance(min_items, int) or isinstance(min_items, bool) or min_items < 0:
+            errors.append(f"Le mot-clé {path}.minItems doit être un entier positif ou nul.")
 
     if "enum" in schema and not isinstance(schema["enum"], list):
         errors.append(f"Le mot-clé {path}.enum doit être une liste.")
@@ -209,6 +215,8 @@ def validate_value(value: object, schema: dict, path: str = "$") -> list[str]:
                 errors.extend(validate_value(value[prop_name], prop_schema, f"{path}.{prop_name}"))
 
     if isinstance(value, list):
+        if len(value) < schema.get("minItems", 0):
+            errors.append(f"Trop peu d'éléments dans {path} : {len(value)} (< {schema['minItems']}).")
         if schema.get("uniqueItems") is True:
             seen: set[str] = set()
             for idx, item in enumerate(value):
@@ -225,28 +233,54 @@ def validate_value(value: object, schema: dict, path: str = "$") -> list[str]:
 
 
 def validate_output_schema(output_schema: dict) -> list[str]:
-    """Vérifie la structure stricte exigée pour output_schema."""
-    errors: list[str] = []
-
+    """Vérifie récursivement la structure stricte exigée pour output_schema."""
+    errors = validate_schema_definition(output_schema, "output_schema")
     if output_schema.get("type") != "object":
         errors.append('output_schema.type doit être "object".')
+    errors.extend(_check_output_node(output_schema, "output_schema", is_root=True))
+    return errors
 
-    props = output_schema.get("properties")
-    if not isinstance(props, dict):
-        errors.append("output_schema.properties doit être un objet.")
 
-    req = output_schema.get("required")
-    req_is_valid = isinstance(req, list) and all(isinstance(item, str) for item in req)
-    if not req_is_valid:
-        errors.append("output_schema.required doit être une liste de chaînes.")
+def _check_output_node(node: object, path: str, is_root: bool = False) -> list[str]:
+    """Contrôle la cohérence d'un nœud : objets fermés, tableaux typés, feuilles typées."""
+    if not isinstance(node, dict):
+        return []  # déjà signalé par validate_schema_definition
 
-    if isinstance(props, dict) and req_is_valid:
-        missing = [field for field in req if field not in props]  # type: ignore[union-attr]
-        if missing:
-            errors.append(f"output_schema.required contient des champs absents de properties : {missing}.")
+    errors: list[str] = []
+    node_type = node.get("type")
+    if node_type is None and "enum" not in node and not is_root:
+        errors.append(f"{path} doit déclarer type ou enum.")
 
-    if output_schema.get("additionalProperties") is not False:
-        errors.append("output_schema.additionalProperties doit être false.")
+    if is_root or node_type == "object":
+        props = node.get("properties")
+        if not isinstance(props, dict):
+            errors.append(f"{path}.properties doit être un objet.")
+        req = node.get("required")
+        if not isinstance(req, list) or not all(isinstance(item, str) for item in req):
+            errors.append(f"{path}.required doit être une liste de chaînes.")
+        elif isinstance(props, dict):
+            missing = [field for field in req if field not in props]
+            if missing:
+                errors.append(f"{path}.required contient des champs absents de properties : {missing}.")
+        if node.get("additionalProperties") is not False:
+            errors.append(f"{path}.additionalProperties doit être false.")
+    else:
+        for key in ("properties", "required", "additionalProperties"):
+            if key in node:
+                errors.append(f"{path}.{key} n'est permis que sur un objet.")
+
+    if node_type == "array":
+        if "items" not in node:
+            errors.append(f"{path}.items est obligatoire pour un tableau.")
+    elif "items" in node:
+        errors.append(f"{path}.items n'est permis que sur un tableau.")
+
+    props = node.get("properties")
+    if isinstance(props, dict):
+        for name, child in props.items():
+            errors.extend(_check_output_node(child, f"{path}.properties.{name}"))
+    if "items" in node:
+        errors.extend(_check_output_node(node["items"], f"{path}.items"))
 
     return errors
 

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Brief de sous-agent",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["role", "scope", "inputs", "acceptance_criteria", "allowed_tools", "max_ctx_hint"],
+  "properties": {
+    "role": {"type": "string", "pattern": "\\s*\\S[\\s\\S]*"},
+    "scope": {"type": "string", "pattern": "\\s*\\S[\\s\\S]*"},
+    "inputs": {"type": "array", "items": {"type": "string", "pattern": "\\s*\\S[\\s\\S]*"}},
+    "acceptance_criteria": {"type": "array", "minItems": 1, "items": {"type": "string", "pattern": "\\s*\\S[\\s\\S]*"}},
+    "allowed_tools": {"type": "array", "uniqueItems": true, "items": {"type": "string", "enum": ["Read", "Grep", "Glob"]}},
+    "max_ctx_hint": {"type": "integer", "minimum": 512, "maximum": 32768}
+  }
+}

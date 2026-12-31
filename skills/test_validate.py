@@ -150,6 +150,35 @@ class TestValidateSkills(unittest.TestCase):
         errors = validate.validate_skill_file(path, self.schema)
         self.assertTrue(any("additionalProperties" in err for err in errors), errors)
 
+    def test_reject_nested_output_schema_defects(self) -> None:
+        closed = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
+        cases = {
+            "items est obligatoire": {"type": "array"},
+            "type ou enum": {"type": "array", "items": {}},
+            "non pris en charge": {"type": "array", "items": {"type": "date"}},
+            "inconnu": {"type": "string", "minLenght": 1},
+            "champs absents": {"type": "array", "items": {**closed, "required": ["x"]}},
+            "required doit": {"type": "object", "properties": {}, "additionalProperties": False},
+            "additionalProperties doit": {**closed, "properties": {"deep": {**closed, "additionalProperties": True}}},
+            "que sur un objet": {"type": "string", "properties": {}},
+        }
+        for expected, child in cases.items():
+            with self.subTest(expected):
+                output = {**closed, "properties": {"child": child}}
+                errors = validate.validate_output_schema(output)
+                self.assertTrue(any(expected in err and "child" in err for err in errors), errors)
+
+    def test_accept_nested_output_schema(self) -> None:
+        leaf = {"enum": ["a", "b"]}
+        item = {"type": "object", "properties": {"k": leaf}, "required": ["k"], "additionalProperties": False}
+        output = {
+            "type": "object",
+            "properties": {"rows": {"type": "array", "items": item}},
+            "required": ["rows"],
+            "additionalProperties": False,
+        }
+        self.assertEqual(validate.validate_output_schema(output), [])
+
     def test_cli_exit_code_on_rejection(self) -> None:
         bad_path = self._write_skill("test-skill.md", self._valid_fields(max_ctx_hint="100"))
         buf = io.StringIO()
