@@ -15,13 +15,13 @@ python3 agent.py --root . --brief brief.json --num-ctx 8192   # brief déjà rel
 
 | Code | Sens |
 | ---: | --- |
-| 0 | Réponse finale |
+| 0 | Réponse finale. Au dernier tour, les outils sont retirés pour forcer une réponse (`forced_final` dans la trace) : elle peut être incomplète |
 | 1 | Échec (compilation, brief invalide, erreur Ollama, réponse vide) |
 | 2 | Erreur d'usage |
 | 3 | Brief refusé par le lint (défaut) ; `--no-strict-lint` passe outre après relecture |
-| 4 | Arrêt sans réponse : `--max-steps` (défaut 5, plafond 10) ou deux fois le même appel en échec |
+| 4 | Arrêt sans réponse : `--max-steps` atteint (défaut 5, plafond 10) ou deux fois le même appel en échec |
 
-- **Contexte** : `num_ctx` = `--num-ctx`, sinon `max_ctx_hint` du brief, plafonné à `--ctx-cap` (16384). Le compilateur propose parfois 2048, trop peu pour plusieurs tours : l'erreur est alors explicite (`truncate: false`), relancer avec `--num-ctx 8192`.
+- **Contexte** : `num_ctx` = `--num-ctx`, sinon `max_ctx_hint` du brief relevé à 8192 au minimum (le compilateur propose parfois 2048, trop peu pour plusieurs tours), le tout plafonné à `--ctx-cap` (16384). Un dépassement produit une erreur explicite (`truncate: false`).
 - **Lint** : un mot de la demande peut être un nom de code (`truncate`, `delete`) et déclencher un faux positif.
 - **Journal** : `logs/agent-<horodatage>.jsonl`, une ligne par appel d'outil et par arrêt. Les arguments (abrégés) sont écrits, les sorties jamais (seulement leur taille).
 - **Limites** : la sandbox borne les chemins, pas le contenu (un `.env` sous `--root` reste lisible). La réponse vient d'un modèle non fiable : vérifier les `fichier:ligne`.

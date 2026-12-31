@@ -129,7 +129,16 @@ class TestLoop(Sandbox):
     def test_max_steps_stops_the_loop(self) -> None:
         fake = FakeOllama(*[calls(("Glob", {"pattern": "*"}))] * 3)
         self.assertEqual(self.run_agent(fake, max_steps=3), ("max_steps", ""))
-        self.assertEqual((len(fake.payloads), self.records()[-1]["status"]), (3, "max_steps"))
+        self.assertEqual(len(fake.payloads), 3)
+        self.assertEqual([r["status"] for r in self.records()], ["ok", "ok", "blocked", "max_steps"])
+
+    def test_last_turn_has_no_tools_and_forces_an_answer(self) -> None:
+        fake = FakeOllama(calls(("Glob", {"pattern": "*"})), {"content": "partiel"})
+        self.assertEqual(self.run_agent(fake, max_steps=2), ("forced_final", "partiel"))
+        self.assertIn("tools", fake.payloads[0])
+        self.assertNotIn("tools", fake.payloads[1])
+        self.assertEqual(fake.payloads[1]["messages"][-1]["content"], agent.LAST_TURN)
+        self.assertEqual(self.records()[-1]["status"], "forced_final")
 
     def test_hard_cap(self) -> None:
         fake = FakeOllama(*[calls(("Glob", {"pattern": "*"}))] * 11)
@@ -159,10 +168,17 @@ class TestCli(Sandbox):
         self.assertEqual((code, out), (0, "réponse\n"))
         self.assertEqual(len(list((self.tmp / "logs").glob("agent-*.jsonl"))), 1)
 
-    def test_num_ctx_is_inherited_and_capped(self) -> None:
-        for flags, expected in (((), 4096), (("--ctx-cap", "1024"), 1024), (("--num-ctx", "99999"), 16384)):
-            chat = self.run_main(BRIEF, *flags)[2]
-            self.assertEqual(chat.call_args.args[0]["options"]["num_ctx"], expected, flags)
+    def test_num_ctx_is_inherited_floored_and_capped(self) -> None:
+        cases = (
+            (2048, (), 8192),  # plancher
+            (12000, (), 12000),  # hérité
+            (2048, ("--ctx-cap", "1024"), 1024),  # le plafond l'emporte sur le plancher
+            (2048, ("--num-ctx", "4096"), 4096),  # un choix explicite n'est pas relevé
+            (2048, ("--num-ctx", "99999"), 16384),
+        )
+        for hint, flags, expected in cases:
+            chat = self.run_main({**BRIEF, "max_ctx_hint": hint}, *flags)[2]
+            self.assertEqual(chat.call_args.args[0]["options"]["num_ctx"], expected, (hint, flags))
 
     def test_no_think(self) -> None:
         self.assertIs(self.run_main(BRIEF)[2].call_args.args[0]["think"], True)
