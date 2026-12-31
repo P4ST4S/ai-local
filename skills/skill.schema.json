@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Frontmatter de skill",
+  "description": "Schéma strict du frontmatter d'un fichier de skill Markdown.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "name",
+    "version",
+    "allowed_tools",
+    "max_ctx_hint",
+    "output_schema"
+  ],
+  "properties": {
+    "name": {
+      "type": "string",
+      "description": "Identifiant en kebab-case, identique au nom de fichier sans extension.",
+      "pattern": "^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$"
+    },
+    "version": {
+      "type": "string",
+      "description": "Version sémantique MAJOR.MINOR.PATCH.",
+      "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
+    },
+    "allowed_tools": {
+      "type": "array",
+      "description": "Liste blanche des outils autorisés (lecture seule uniquement).",
+      "uniqueItems": true,
+      "items": {
+        "type": "string",
+        "enum": [
+          "Read",
+          "Grep",
+          "Glob"
+        ]
+      }
+    },
+    "max_ctx_hint": {
+      "type": "integer",
+      "description": "Taille indicative maximale du contexte en jetons.",
+      "minimum": 512,
+      "maximum": 32768
+    },
+    "output_schema": {
+      "type": "object",
+      "description": "Schéma JSON de la sortie structurée attendue."
+    }
+  }
+}

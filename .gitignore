@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.DS_Store
+.remember/
+.venv/
+graphify-out/
+*.tmp
+*.log
