@@ -1,6 +1,10 @@
 """Compile une demande courte en brief de sous-agent via Ollama local (stdlib uniquement).
 
 Usage : python3 compile.py "demande" [--skill agent-brief] [--ctx-cap 16384] [--digest SHA256]
+                               [--strict-lint] [--no-think]
+
+Codes de sortie : 0 brief émis, 1 échec de compilation, 2 usage (argparse),
+3 brief émis mais warnings de lint sous --strict-lint.
 
 max_ctx_hint : borné à [512, min(max_ctx_hint du skill, --ctx-cap)]. La borne est annoncée au
 modèle (prompt et schéma transmis) et garantie par check_brief (réparation puis échec).
@@ -35,6 +39,7 @@ DEFAULT_CTX_CAP = 16384
 NUM_PREDICT = 4096
 TEMPERATURE = 0.2
 TIMEOUT_S = 300
+EXIT_LINT = 3  # 2 est déjà pris par argparse
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
 
 # Motifs appliqués à un texte en minuscules et sans accents.
@@ -144,12 +149,14 @@ def _wire_schema(node: Any) -> Any:
     return node
 
 
-def _payload(messages: list[dict], schema: dict, num_ctx: int, use_tool: bool) -> dict[str, Any]:
+def _payload(
+    messages: list[dict], schema: dict, num_ctx: int, use_tool: bool, think: bool = False
+) -> dict[str, Any]:
     payload: dict[str, Any] = {
         "model": MODEL,
         "messages": messages,
         "stream": False,
-        "think": use_tool,  # format + think=true échoue (0/6, bench/check_tools.md)
+        "think": use_tool and think,  # format + think=true échoue (0/6, bench/check_tools.md)
         "truncate": False,  # erreur explicite plutôt que troncature silencieuse
         "options": {"num_ctx": num_ctx, "num_predict": NUM_PREDICT, "temperature": TEMPERATURE},
     }
@@ -196,6 +203,7 @@ def compile_brief(
     skill: str = "agent-brief",
     ctx_cap: int = DEFAULT_CTX_CAP,
     send: Callable[[dict], dict] = chat,
+    think: bool = True,
 ) -> tuple[dict, dict]:
     """Retourne (brief validé, trace). Au plus : tool call, fallback format, 1 réparation."""
     body, allowed, num_ctx = load_skill(skill, ctx_cap)
@@ -220,7 +228,7 @@ def compile_brief(
     messages = [{"role": "system", "content": system}, {"role": "user", "content": prompt}]
 
     try:
-        brief = _tool_arguments(send(_payload(messages, wire, num_ctx, use_tool=True)))
+        brief = _tool_arguments(send(_payload(messages, wire, num_ctx, use_tool=True, think=think)))
         tool_error = None
     except CompileError as exc:  # ex. HTTP 500 sur un tool call mal formé
         brief, tool_error = None, str(exc)
@@ -256,6 +264,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--digest", default=PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
     )
+    parser.add_argument(
+        "--strict-lint", action="store_true", help=f"sortie {EXIT_LINT} si le lint lève un warning"
+    )
+    parser.add_argument(
+        "--no-think", action="store_true", help="tool call sans raisonnement (plus rapide)"
+    )
     args = parser.parse_args(argv)
     if args.ctx_cap < 512:
         parser.error("--ctx-cap doit être >= 512")
@@ -263,13 +277,13 @@ def main(argv: list[str] | None = None) -> int:
     if digest_warning:
         logging.warning(digest_warning)
     try:
-        brief, trace = compile_brief(args.prompt, args.skill, args.ctx_cap)
+        brief, trace = compile_brief(args.prompt, args.skill, args.ctx_cap, think=not args.no_think)
     except CompileError as exc:
         print(f"ÉCHEC : {exc}", file=sys.stderr)
         return 1
     print(json.dumps(brief, ensure_ascii=False, indent=2))
     print(f"[compile] {json.dumps(trace, ensure_ascii=False)}", file=sys.stderr)
-    return 0
+    return EXIT_LINT if args.strict_lint and trace["warnings"] else 0
 
 
 if __name__ == "__main__":

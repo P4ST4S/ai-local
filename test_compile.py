@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import io
 import json
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 import compile as compiler
 
@@ -152,6 +155,37 @@ class TestLint(unittest.TestCase):
         warnings = compiler.lint_brief("audite", brief)
         self.assertTrue(any("(role) : « nettoyage »" in w for w in warnings), warnings)
         self.assertTrue(any("invérifiable" in w for w in warnings), warnings)
+
+
+class TestCli(unittest.TestCase):
+    """main() de bout en bout : seul le transport HTTP est simulé."""
+
+    def run_main(self, prompt: str, *flags: str) -> tuple[int, str, str, dict]:
+        body = json.dumps({"message": tool_reply(BRIEF)}).encode("utf-8")
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch("urllib.request.build_opener") as build, redirect_stdout(out), redirect_stderr(err):
+            build.return_value.open.return_value = io.BytesIO(body)
+            code = compiler.main([prompt, "--digest", "", *flags])
+        payload = json.loads(build.return_value.open.call_args.args[0].data)
+        return code, out.getvalue(), err.getvalue(), payload
+
+    def test_exit_code_and_streams(self) -> None:
+        cases = (
+            ("supprime tout", ("--strict-lint",), compiler.EXIT_LINT),
+            ("supprime tout", (), 0),
+            ("audite", ("--strict-lint",), 0),
+        )
+        for prompt, flags, expected in cases:
+            with self.subTest(prompt=prompt, flags=flags):
+                code, out, err, _ = self.run_main(prompt, *flags)
+                self.assertEqual(code, expected)
+                self.assertEqual(json.loads(out), BRIEF)  # stdout = le brief, rien d'autre
+                trace = json.loads(err.removeprefix("[compile] "))
+                self.assertEqual(bool(trace["warnings"]), prompt == "supprime tout")
+
+    def test_no_think_flag(self) -> None:
+        self.assertIs(self.run_main("audite")[3]["think"], True)
+        self.assertIs(self.run_main("audite", "--no-think")[3]["think"], False)
 
 
 class TestDigest(unittest.TestCase):
