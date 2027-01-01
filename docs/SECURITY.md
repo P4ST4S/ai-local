@@ -48,3 +48,10 @@ Document de référence à valider avant toute connexion d'outils ou de serveurs
 - [ ] **Journalisation sans secrets** : tracer les briefs produits et les outils invoqués pour audit, sans journaliser de clés, jetons ni données sensibles.
 - [ ] **Isolation des secrets** : vérifier qu'aucun secret n'est présent dans l'environnement du serveur MCP ni transmis au modèle.
 - [ ] **Acceptation explicite du risque** : acter par écrit l'absence de garde-fous de refus du modèle « abliterated », ou choisir un modèle à provenance vérifiée avant tout traitement de données non fiables.
+
+## 4. Limites de `McpCall`
+
+- **Privilèges** : le processus serveur MCP s'exécute avec les droits de l'utilisateur (aucune sandbox OS, accès fichiers et réseau de l'utilisateur). Seul son environnement est réduit aux variables `PATH`, `HOME`, `LANG` et `TMPDIR`.
+- **Configuration et approbation** : `--mcp-config` exige un fichier JSON strict situé hors de `--root`, avec des noms de serveurs et d'outils explicites (sans `*`). `McpCall` reste désactivé en `read-only` et exige une confirmation `[y/N]` affichant serveur, outil et arguments (sauf `--yes` ou `full-access`).
+- **Transport et protocole** : stdio uniquement (`shell=False`, `stderr` ignoré), un nouveau processus par appel tué (`SIGKILL` du groupe) à la fin de l'appel ou au délai `--test-timeout`. Le client tente `2026-07-28` (`server/discover`), puis se replie sur `2025-11-25` (`initialize` + `notifications/initialized`). Les réponses sont lues jusqu'à 4 Mo (blocs `text` seuls) et les erreurs tronquées à 500 caractères.
+- **Sorties et secrets** : si la sortie dépasse les seuils de compression, le résultat brut complet est archivé dans `<log_dir>/<journal_sans_suffixe>/<NNN>-McpCall.log` (mode `0600`). Le masquage (`looks_secret`) reste une heuristique.
