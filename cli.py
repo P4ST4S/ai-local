@@ -125,7 +125,8 @@ class Session:
                        approval_mode=self.mode, approved=approved, exit_code=exit_code, **extra)
 
     def tools(self) -> list[str]:
-        return [*tools_ro.TOOLS, *(tools_rw.SPECS if self.mode != "read-only" else ())]
+        write_tools = [name for name in tools_rw.SPECS if name != "McpCall"]
+        return [*tools_ro.TOOLS, *(write_tools if self.mode != "read-only" else ())]
 
     def approve(self, question: str) -> bool:
         return self.mode == "full-access" or self.args.yes or ask_user(question)

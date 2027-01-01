@@ -1134,5 +1134,392 @@ class TestReadToolsAndCompression(Base):
         self.assertEqual(re.findall(r"150:", wide_summary), ["150:"])
 
 
+class TestStateAndGitInspect(Base):
+    """Tests de check_target/.ai-local, looks_secret, State et GitInspect."""
+
+    def test_check_target_refuses_ai_local_and_in_root_symlinks(self) -> None:
+        (self.root / ".ai-local").mkdir()
+        (self.root / "in_link.py").symlink_to(self.root / "a.py")
+        for path in (".ai-local/tasks.json", ".AI-LOCAL/memory.md", "sub/.ai-local/x", "in_link.py"):
+            with self.subTest(path=path), self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+                tools_rw.plan_patch(self.root, {"path": path, "old": "", "new": "x"})
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            tools_rw.plan_patch(self.root, {"diff": "--- /dev/null\n+++ b/.ai-local/x\n@@ -0,0 +1 @@\n+x\n"})
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            tools_rw.check_target(self.root, "in_link.py", allow_dotenv=True)
+        # plan_test utilise désormais resolve_safe (refuse symlink et .env)
+        (self.root / ".env").write_text("K=1\n", encoding="utf-8")
+        for cmd in ("python3 -m unittest discover -s in_link.py", "python3 -m unittest discover -s .env"):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+                tools_rw.plan_test(self.root, {"command": cmd}, tools_rw.DEFAULT_ALLOWLIST)
+
+    def test_looks_secret(self) -> None:
+        jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3OCJ9.sig12345"
+        secrets = (
+            "password = hunter2",
+            "passwd: abc",
+            "mot de passe : monsecret",
+            "secret=top",
+            "token: xyz",
+            "api key = 1234",
+            '{"api_key": "abc123"}',
+            '{"token": "xyz"}',
+            "DB_PASSWORD=val",
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "-----BEGIN PRIVATE KEY-----",
+            "sk-12345678abcd",
+            "ghp_1234567890abcdef",
+            "github_pat_1234567890",
+            "AKIAIOSFODNN7EXAMPLE",
+            "xoxb-1234-5678-abcd",
+            "xoxp-12345678-abcd",
+            "Bearer abcdefghijklmnop1234",
+            jwt,
+        )
+        for sample in secrets:
+            with self.subTest(sample=sample, expected=True):
+                self.assertTrue(tools_rw.looks_secret(sample))
+        prose = (
+            "le token est lu dans compile.py",
+            "Attention : le token est lu dans compile.py",
+            "vérifier le mot de passe utilisateur",
+            "max_tokens = 100",
+            'password = ""',
+            "Bearer token",
+            "tâche normale sans secret",
+        )
+        for sample in prose:
+            with self.subTest(sample=sample, expected=False):
+                self.assertFalse(tools_rw.looks_secret(sample))
+
+    def test_state_persist_false_and_switch_to_true(self) -> None:
+        state_dir = self.root / ".ai-local"
+        state_dir.mkdir()
+        (state_dir / "tasks.json").write_text(
+            json.dumps([{"id": 1, "title": "existant", "status": "todo"}]), encoding="utf-8"
+        )
+        (state_dir / "memory.md").write_text("- 2026-12-01 note initiale\n", encoding="utf-8")
+
+        state = tools_rw.State(self.root)
+        self.assertEqual(state.tasks({"action": "list"}, persist=False), "#1 [todo] existant")
+        out = state.tasks({"action": "add", "title": "  tâche\n  session  "}, persist=False)
+        self.assertEqual(out, "#1 [todo] existant\n#2 [todo] tâche session")
+        self.assertFalse((state_dir / ".gitignore").exists())
+        disk_tasks = json.loads((state_dir / "tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual(len(disk_tasks), 1)
+
+        note_line = state.append({"text": "  memo\n session "}, persist=False)
+        self.assertRegex(note_line, r"^- \d{4}-\d{2}-\d{2} memo session$")
+        self.assertIn("memo session", state.read_notes(persist=False))
+        self.assertNotIn("memo session", (state_dir / "memory.md").read_text(encoding="utf-8"))
+
+        # Passage à persist=True : les données de session ne sont pas perdues
+        self.assertIn("#2 [doing] tâche session", state.tasks({"action": "update", "id": "2", "status": "doing"}, True))
+        self.assertEqual((state_dir / ".gitignore").read_text(encoding="utf-8").strip(), "*")
+        disk_tasks = json.loads((state_dir / "tasks.json").read_text(encoding="utf-8"))
+        self.assertEqual([(t["id"], t["status"]) for t in disk_tasks], [(1, "todo"), (2, "doing")])
+
+        state.append({"text": "persistée"}, persist=True)
+        disk_notes = (state_dir / "memory.md").read_text(encoding="utf-8")
+        self.assertIn("note initiale", disk_notes)
+        self.assertIn("memo session", disk_notes)
+        self.assertIn("persistée", disk_notes)
+
+    def test_state_persist_false_creates_no_dir(self) -> None:
+        state = tools_rw.State(self.root)
+        self.assertEqual(state.tasks({"action": "list"}, persist=False), "(aucune tâche)")
+        self.assertEqual(state.read_notes(persist=False), "(aucune note)")
+        state.tasks({"action": "add", "title": "temporaire"}, persist=False)
+        state.append({"text": "éphémère"}, persist=False)
+        self.assertFalse((self.root / ".ai-local").exists())
+
+    def test_state_eviction_and_limits(self) -> None:
+        state = tools_rw.State(self.root)
+        for i in range(1, 31):
+            state.tasks({"action": "add", "title": f"t{i}"}, persist=False)
+        with self.assertRaisesRegex(tools_ro.ToolError, "30"):
+            state.tasks({"action": "add", "title": "trop"}, persist=False)
+        state.tasks({"action": "update", "id": 2, "status": "done"}, persist=False)
+        state.tasks({"action": "update", "id": 5, "status": "done"}, persist=False)
+        out = state.tasks({"action": "add", "title": "t31"}, persist=False)
+        self.assertNotIn("#2 [done]", out)
+        self.assertIn("#5 [done]", out)
+        self.assertIn("#31 [todo] t31", out)
+        self.assertEqual(len(out.splitlines()), 30)
+
+        for i in range(1, 55):
+            state.append({"text": f"n{i}"}, persist=False)
+        notes = state.read_notes(persist=False).splitlines()
+        self.assertEqual(len(notes), 50)
+        self.assertTrue(notes[0].endswith(" n5"))
+        self.assertTrue(notes[-1].endswith(" n54"))
+
+    def test_state_refuses_secrets_bad_args_symlinks_and_corrupt_json(self) -> None:
+        state = tools_rw.State(self.root)
+        secret = "sk-supersecret123456"
+        with self.assertRaises(tools_ro.ToolError) as task_err:
+            state.tasks({"action": "add", "title": f"clé {secret}"}, persist=True)
+        self.assertNotIn(secret, str(task_err.exception))
+        with self.assertRaises(tools_ro.ToolError) as note_err:
+            state.append({"text": f"clé {secret}"}, persist=True)
+        self.assertNotIn(secret, str(note_err.exception))
+        self.assertFalse((self.root / ".ai-local").exists())
+
+        for bad_args in (
+            {"action": "list", "extra": 1},
+            {"action": "delete"},
+            {"action": "add", "title": "   "},
+            {"action": "add", "title": "x" * 201},
+            {"action": "update", "id": True, "status": "done"},
+            {"action": "update", "id": "abc", "status": "done"},
+            {"action": "update", "id": 1, "status": "autre"},
+        ):
+            with self.subTest(args=bad_args), self.assertRaises(tools_ro.ToolError):
+                state.tasks(bad_args, persist=False)
+        for bad_note in ({}, {"text": 1}, {"text": "x", "extra": 1}, {"text": "   "}, {"text": "x" * 301}):
+            with self.subTest(note=bad_note), self.assertRaises(tools_ro.ToolError):
+                state.append(bad_note, persist=False)
+
+        # Fichier tasks.json corrompu préservé
+        state_dir = self.root / ".ai-local"
+        state_dir.mkdir()
+        corrupt = b"{pas du json"
+        (state_dir / "tasks.json").write_bytes(corrupt)
+        corrupt_state = tools_rw.State(self.root)
+        with self.assertRaises(tools_ro.ToolError):
+            corrupt_state.tasks({"action": "list"}, persist=True)
+        with self.assertRaises(tools_ro.ToolError):
+            corrupt_state.tasks({"action": "add", "title": "ne doit pas écraser"}, persist=True)
+        self.assertEqual((state_dir / "tasks.json").read_bytes(), corrupt)
+
+        # Symlink dans .ai-local et dossier .ai-local symbolique refusés
+        (state_dir / "tasks.json").unlink()
+        outside = self.tmp / "outside.json"
+        outside.write_text("[]", encoding="utf-8")
+        (state_dir / "tasks.json").symlink_to(outside)
+        with self.assertRaisesRegex(tools_ro.ToolError, "symbolique"):
+            tools_rw.State(self.root).tasks({"action": "list"}, persist=False)
+
+        other_root = self.tmp / "other"
+        other_root.mkdir()
+        (other_root / ".ai-local").symlink_to(state_dir)
+        with self.assertRaisesRegex(tools_ro.ToolError, "symbolique"):
+            tools_rw.State(other_root).read_notes(persist=False)
+
+    def test_git_inspect(self) -> None:
+        self.assertIn("?? a.py", tools_rw.git_inspect(self.root, {"op": "status"}))
+        self.assertEqual(tools_rw.git_inspect(self.root, {"op": "diff"}), "(rien à signaler)")
+        subprocess.run(["git", "-C", str(self.root), "add", "a.py"], check=True)
+        subprocess.run(
+            ["git", "-C", str(self.root), "-c", "user.name=T", "-c", "user.email=t@t", "commit", "-qm", "init"],
+            check=True,
+        )
+        self.assertIn("init", tools_rw.git_inspect(self.root, {"op": "log"}))
+        self.assertEqual(tools_rw.git_inspect(self.root, {"op": "status"}), "(rien à signaler)")
+        (self.root / "a.py").write_text("x = 2\n", encoding="utf-8")
+        self.assertIn("a.py", tools_rw.git_inspect(self.root, {"op": "diff"}))
+
+        for bad in ({"op": "show"}, {"op": "status", "extra": "x"}, {}, "status"):
+            with self.subTest(bad=bad), self.assertRaises(tools_ro.ToolError):
+                tools_rw.git_inspect(self.root, bad)
+        non_git = self.tmp / "nogit"
+        non_git.mkdir()
+        with self.assertRaises(tools_ro.ToolError):
+            tools_rw.git_inspect(non_git, {"op": "status"})
+
+
+class TestMcpClient(Base):
+    """Tests de configuration, allowlist et protocole stdio MCP (modern, legacy, silent)."""
+
+    def write_script(self, name: str, body: str) -> Path:
+        path = self.tmp / name
+        path.write_text(body, encoding="utf-8")
+        return path
+
+    def test_load_mcp_config_validation(self) -> None:
+        cfg_path = self.tmp / "mcp.json"
+        valid = {"servers": {"demo": {"command": [sys.executable, "-c", "pass"], "tools": ["ping"]}}}
+        cfg_path.write_text(json.dumps(valid), encoding="utf-8")
+        loaded = tools_rw.load_mcp_config(cfg_path, self.root)
+        self.assertEqual(loaded["demo"]["tools"], ["ping"])
+
+        # Configuration sous la racine (ou lien symbolique vers la racine) refusée
+        in_root = self.root / "mcp.json"
+        in_root.write_text(json.dumps(valid), encoding="utf-8")
+        link_to_root = self.tmp / "mcp_link.json"
+        link_to_root.symlink_to(in_root)
+        for path in (in_root, link_to_root):
+            with self.subTest(path=path), self.assertRaisesRegex(tools_ro.ToolError, "racine"):
+                tools_rw.load_mcp_config(path, self.root)
+
+        bad_configs = (
+            {"servers": {}, "extra": 1},
+            {"servers": {"*": {"command": ["x"], "tools": ["t"]}}},
+            {"servers": {"s": {"command": ["x"], "tools": ["*"]}}},
+            {"servers": {"s": {"command": ["x"], "tools": ["read_*"]}}},
+            {"servers": {"s": {"command": [], "tools": ["t"]}}},
+            {"servers": {"s": {"command": ["x"], "tools": []}}},
+            {"servers": {"s": {"command": [123], "tools": ["t"]}}},
+            {"servers": {"s": {"command": ["x"], "tools": ["t"], "env": {}}}},
+        )
+        for bad in bad_configs:
+            with self.subTest(bad=bad):
+                cfg_path.write_text(json.dumps(bad), encoding="utf-8")
+                with self.assertRaises(tools_ro.ToolError):
+                    tools_rw.load_mcp_config(cfg_path, self.root)
+
+    def test_plan_mcp_allowlist_and_specs(self) -> None:
+        with self.assertRaisesRegex(tools_ro.ToolDenied, "McpCall désactivé"):
+            tools_rw.plan_mcp({}, {"server": "s", "tool": "t"})
+        servers = {"demo": {"command": ["x"], "tools": ["ping"]}}
+        self.assertEqual(tools_rw.plan_mcp(servers, {"server": "demo", "tool": "ping"}), ("demo", "ping", {}))
+        self.assertEqual(
+            tools_rw.plan_mcp(servers, {"server": "demo", "tool": "ping", "arguments": {"n": 1}}),
+            ("demo", "ping", {"n": 1}),
+        )
+        with self.assertRaises(tools_ro.ToolDenied):
+            tools_rw.plan_mcp(servers, {"server": "other", "tool": "ping"})
+        with self.assertRaises(tools_ro.ToolDenied):
+            tools_rw.plan_mcp(servers, {"server": "demo", "tool": "ping2"})
+        with self.assertRaises(tools_ro.ToolError):
+            tools_rw.plan_mcp(servers, {"server": "demo", "tool": "ping", "arguments": []})
+        with self.assertRaises(tools_ro.ToolError):
+            tools_rw.plan_mcp(servers, {"server": "demo", "tool": "ping", "extra": 1})
+
+        self.assertEqual(set(tools_rw.SPECS), {"ApplyPatch", "RunTest", "McpCall"})
+        self.assertEqual(
+            set(tools_rw.STATE_SPECS), {"TaskState", "MemoryRead", "MemoryAppend", "GitInspect"}
+        )
+        self.assertEqual(tools_rw.STATE_SPECS["TaskState"]["function"]["parameters"]["properties"]["id"]["type"],
+                         "integer")
+        self.assertEqual(
+            tools_rw.STATE_SPECS["TaskState"]["function"]["parameters"]["properties"]["action"]["enum"],
+            ["list", "add", "update"],
+        )
+        self.assertEqual(
+            tools_rw.SPECS["McpCall"]["function"]["parameters"]["properties"]["arguments"]["type"], "object"
+        )
+        self.assertNotIn("McpCall", self.session().tools())
+
+    def test_mcp_call_modern_protocol_and_filtering(self) -> None:
+        script = self.write_script(
+            "mcp_modern.py",
+            """import json, os, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    if method == "server/discover":
+        print("pas du json", flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "method": "notifications/log", "params": {}}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "method": "server/ping"}), flush=True)
+        print(json.dumps({"jsonrpc": "2.0", "id": 999, "result": {}}), flush=True)
+        assert req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"supportedVersions": ["2026-07-28"]}}
+        print(json.dumps(resp), flush=True)
+    elif method == "tools/call":
+        assert req["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"] == "2026-07-28"
+        env_keys = sorted(os.environ.keys())
+        text = f"{req['params']['name']}:{req['params']['arguments']['x']}:{','.join(env_keys)}"
+        resp = {
+            "jsonrpc": "2.0",
+            "id": req["id"],
+            "result": {"content": [{"type": "text", "text": text}, {"type": "image", "data": "abc"}]},
+        }
+        print(json.dumps(resp), flush=True)
+""",
+        )
+        with mock.patch.dict(os.environ, {**os.environ, "TOP_SECRET_ENV": "ne_doit_pas_passer"}):
+            result = tools_rw.mcp_call([sys.executable, str(script)], "echo", {"x": 42}, self.root, timeout=5)
+        self.assertIn("echo:42:", result)
+        self.assertIn("[contenu image ignoré]", result)
+        self.assertNotIn("TOP_SECRET_ENV", result)
+
+    def test_mcp_call_legacy_fallback(self) -> None:
+        script = self.write_script(
+            "mcp_legacy.py",
+            """import json, sys
+seen = []
+for line in sys.stdin:
+    req = json.loads(line)
+    method = req.get("method")
+    seen.append(method)
+    if method == "server/discover":
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32601, "message": "inconnu"}}),
+              flush=True)
+    elif method == "initialize":
+        assert req["params"]["protocolVersion"] == "2025-11-25"
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"protocolVersion": "2025-11-25"}}),
+              flush=True)
+    elif method == "notifications/initialized":
+        continue
+    elif method == "tools/call":
+        assert seen == ["server/discover", "initialize", "notifications/initialized", "tools/call"]
+        assert "_meta" not in req["params"]
+        print(json.dumps({"jsonrpc": "2.0", "id": req["id"], "result": {"content": [{"type": "text", "text": "ok"}]}}),
+              flush=True)
+""",
+        )
+        self.assertEqual(tools_rw.mcp_call([sys.executable, str(script)], "ping", {}, self.root, timeout=5), "ok")
+
+    def test_mcp_call_silent_timeout_kills_process(self) -> None:
+        pid_file = self.tmp / "silent.pid"
+        script = self.write_script(
+            "mcp_silent.py",
+            f"""import os, pathlib, sys, time
+pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()), encoding="utf-8")
+sys.stdout.write("{{")
+sys.stdout.flush()
+time.sleep(30)
+""",
+        )
+        with self.assertRaisesRegex(tools_ro.ToolError, "Délai MCP"):
+            tools_rw.mcp_call([sys.executable, str(script)], "ping", {}, self.root, timeout=0.6)
+        pid = int(pid_file.read_text(encoding="utf-8"))
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_mcp_call_errors_and_size_limit(self) -> None:
+        err_script = self.write_script(
+            "mcp_err.py",
+            """import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "server/discover":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"supportedVersions": ["2026-07-28"]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"isError": True,
+                "content": [{"type": "text", "text": "E" * 900}]}}
+    print(json.dumps(resp), flush=True)
+""",
+        )
+        with self.assertRaises(tools_ro.ToolError) as err:
+            tools_rw.mcp_call([sys.executable, str(err_script)], "boom", {}, self.root, timeout=5)
+        self.assertLessEqual(len(str(err.exception)), 500)
+
+        # Erreur JSON-RPC coupée à 500 caractères et limite de taille dépassée
+        rpc_err_script = self.write_script(
+            "mcp_rpc_err.py",
+            """import json, sys
+for line in sys.stdin:
+    req = json.loads(line)
+    if req.get("method") == "server/discover":
+        resp = {"jsonrpc": "2.0", "id": req["id"], "result": {"supportedVersions": ["2026-07-28"]}}
+    else:
+        resp = {"jsonrpc": "2.0", "id": req["id"], "error": {"code": -32000, "message": "X" * 900}}
+    print(json.dumps(resp), flush=True)
+""",
+        )
+        with self.assertRaises(tools_ro.ToolError) as rpc_err:
+            tools_rw.mcp_call([sys.executable, str(rpc_err_script)], "boom", {}, self.root, timeout=5)
+        self.assertLessEqual(len(str(rpc_err.exception)), 500)
+
+        with mock.patch.object(tools_rw, "MCP_MAX_BYTES", 200):
+            with self.assertRaisesRegex(tools_ro.ToolError, "4 Mo"):
+                tools_rw.mcp_call([sys.executable, str(err_script)], "boom", {}, self.root, timeout=5)
+
+        with self.assertRaises(tools_ro.ToolError):
+            tools_rw.mcp_call(["/commande/inexistante/mcp"], "boom", {}, self.root, timeout=5)
+
+
 if __name__ == "__main__":
     unittest.main()
