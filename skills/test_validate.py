@@ -1,4 +1,4 @@
-"""Tests unitaires du validateur de skills."""
+"""Unit tests for the skill validator."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ import validate  # noqa: E402
 
 
 class TestValidateSkills(unittest.TestCase):
-    """Couvre les skills livrés et chaque cas de rejet strict."""
+    """Covers bundled skills and each strict rejection case."""
 
     def setUp(self) -> None:
         self.schema = validate.load_schema()
@@ -71,7 +71,7 @@ class TestValidateSkills(unittest.TestCase):
         bad_schema["properties"]["allowed_tools"]["items"]["minLength"] = 1
         path = self._write_skill("test-skill.md", self._valid_fields())
         errors = validate.validate_skill_file(path, bad_schema)
-        self.assertTrue(any("inconnu" in err and "minLength" in err for err in errors), errors)
+        self.assertTrue(any("Unknown" in err and "minLength" in err for err in errors), errors)
 
     def test_reject_missing_field(self) -> None:
         lines = [line for line in self._valid_fields() if not line.startswith("version:")]
@@ -89,7 +89,7 @@ class TestValidateSkills(unittest.TestCase):
         lines = self._valid_fields() + ['name: "test-skill"']
         path = self._write_skill("test-skill.md", lines)
         errors = validate.validate_skill_file(path, self.schema)
-        self.assertTrue(any("dupliquée" in err and "name" in err for err in errors), errors)
+        self.assertTrue(any("Duplicate" in err and "name" in err for err in errors), errors)
 
     def test_reject_tool_outside_allowlist(self) -> None:
         path = self._write_skill("test-skill.md", self._valid_fields(allowed_tools='["Read", "Bash"]'))
@@ -104,12 +104,12 @@ class TestValidateSkills(unittest.TestCase):
     def test_reject_name_different_from_stem(self) -> None:
         path = self._write_skill("mon-skill.md", self._valid_fields(name="autre-nom"))
         errors = validate.validate_skill_file(path, self.schema)
-        self.assertTrue(any("ne correspond pas" in err and "mon-skill" in err for err in errors), errors)
+        self.assertTrue(any("does not match" in err and "mon-skill" in err for err in errors), errors)
 
     def test_reject_empty_body(self) -> None:
         path = self._write_skill("test-skill.md", self._valid_fields(), body="   \n\t\n")
         errors = validate.validate_skill_file(path, self.schema)
-        self.assertTrue(any("vide" in err for err in errors), errors)
+        self.assertTrue(any("empty" in err for err in errors), errors)
 
     def test_reject_output_schema_not_object(self) -> None:
         bad_output = json.dumps(
@@ -135,7 +135,7 @@ class TestValidateSkills(unittest.TestCase):
         )
         path = self._write_skill("test-skill.md", self._valid_fields(output_schema=bad_output))
         errors = validate.validate_skill_file(path, self.schema)
-        self.assertTrue(any("absents" in err and "absent" in err for err in errors), errors)
+        self.assertTrue(any("missing" in err and "absent" in err for err in errors), errors)
 
     def test_reject_output_schema_additional_properties_not_false(self) -> None:
         bad_output = json.dumps(
@@ -153,14 +153,14 @@ class TestValidateSkills(unittest.TestCase):
     def test_reject_nested_output_schema_defects(self) -> None:
         closed = {"type": "object", "properties": {}, "required": [], "additionalProperties": False}
         cases = {
-            "items est obligatoire": {"type": "array"},
-            "type ou enum": {"type": "array", "items": {}},
-            "non pris en charge": {"type": "array", "items": {"type": "date"}},
-            "inconnu": {"type": "string", "minLenght": 1},
-            "champs absents": {"type": "array", "items": {**closed, "required": ["x"]}},
-            "required doit": {"type": "object", "properties": {}, "additionalProperties": False},
-            "additionalProperties doit": {**closed, "properties": {"deep": {**closed, "additionalProperties": True}}},
-            "que sur un objet": {"type": "string", "properties": {}},
+            "items is required": {"type": "array"},
+            "type or enum": {"type": "array", "items": {}},
+            "Unsupported": {"type": "array", "items": {"type": "date"}},
+            "Unknown": {"type": "string", "minLenght": 1},
+            "missing from properties": {"type": "array", "items": {**closed, "required": ["x"]}},
+            "required must": {"type": "object", "properties": {}, "additionalProperties": False},
+            "additionalProperties must": {**closed, "properties": {"deep": {**closed, "additionalProperties": True}}},
+            "only allowed on an object": {"type": "string", "properties": {}},
         }
         for expected, child in cases.items():
             with self.subTest(expected):
@@ -185,7 +185,7 @@ class TestValidateSkills(unittest.TestCase):
         with contextlib.redirect_stdout(buf):
             code = validate.main([str(bad_path)])
         self.assertEqual(code, 1)
-        self.assertIn("REJET", buf.getvalue())
+        self.assertIn("REJECTED", buf.getvalue())
 
 
 if __name__ == "__main__":

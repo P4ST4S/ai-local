@@ -1,13 +1,13 @@
-"""Compile une demande courte en brief de sous-agent via Ollama local (stdlib uniquement).
+"""Compiles a short prompt into a subagent brief via local Ollama (stdlib only).
 
-Usage : python3 compile.py "demande" [--skill agent-brief] [--ctx-cap 16384] [--digest SHA256]
-                               [--strict-lint] [--no-think]
+Usage: python3 compile.py "prompt" [--skill agent-brief] [--ctx-cap 16384] [--digest SHA256]
+                              [--strict-lint] [--no-think]
 
-Codes de sortie : 0 brief émis, 1 échec de compilation, 2 usage (argparse),
-3 brief émis mais warnings de lint sous --strict-lint.
+Exit codes: 0 brief emitted, 1 compilation failure, 2 usage (argparse),
+3 brief emitted with lint warnings under --strict-lint.
 
-max_ctx_hint : borné à [512, min(max_ctx_hint du skill, --ctx-cap)]. La borne est annoncée au
-modèle (prompt et schéma transmis) et garantie par check_brief (réparation puis échec).
+max_ctx_hint: clamped to [512, min(skill max_ctx_hint, --ctx-cap)]. The bound is stated to the
+model (prompt and wire schema) and enforced by check_brief (repair then fail).
 """
 
 from __future__ import annotations
@@ -39,12 +39,12 @@ DEFAULT_CTX_CAP = 16384
 NUM_PREDICT = 4096
 TEMPERATURE = 0.2
 TIMEOUT_S = 300
-EXIT_LINT = 3  # 2 est déjà pris par argparse
+EXIT_LINT = 3  # 2 is already used by argparse
 READ_ONLY_TOOLS = {"Read", "Grep", "Glob"}
 
-# Motifs appliqués à un texte en minuscules et sans accents.
-# ponytail: mots-clés FR/EN sans analyse de la négation ni des synonymes ; faux positifs
-# tolérés puisque les warnings ne bloquent rien.
+# Patterns applied to lowercased text without accents.
+# ponytail: FR/EN keywords without negation or synonym analysis; false positives
+# are tolerated since warnings do not block.
 DESTRUCTIVE = re.compile(
     r"\b(?:supprim\w*|suppression|effac\w*|ecras\w*|detrui\w*|destruction|nettoy\w*|purg(?:e|er|ez)|vid(?:er|ez|age)"
     r"|delete|remove|wipe|overwrite|truncate|drop (?:table|database)|reset --hard|push (?:-f\b|--force)"
@@ -59,23 +59,23 @@ UNVERIFIABLE = re.compile(
 
 
 class CompileError(Exception):
-    """Échec de compilation : skill invalide, erreur Ollama ou brief non conforme."""
+    """Compilation failure: invalid skill, Ollama error, or non-conforming brief."""
 
 
 def load_skill(name: str, ctx_cap: int = DEFAULT_CTX_CAP) -> tuple[str, list[str], int]:
-    """Retourne (corps, outils autorisés, num_ctx) d'un skill validé."""
+    """Return (body, allowed tools, num_ctx) for a validated skill."""
     if not re.fullmatch(r"[a-z][a-z0-9]*(?:-[a-z0-9]+)*", name):
-        raise CompileError(f"Nom de skill invalide : {name!r}")
+        raise CompileError(f"Invalid skill name: {name!r}")
     path = ROOT / "skills" / f"{name}.md"
     errors = validate.validate_skill_file(path)
     if errors:
-        raise CompileError(f"Skill {name!r} rejeté : {' ; '.join(errors)}")
+        raise CompileError(f"Skill {name!r} rejected: {'; '.join(errors)}")
     data, body, _ = validate.parse_frontmatter(path.read_text(encoding="utf-8"))
     return body, data["allowed_tools"], min(data["max_ctx_hint"], ctx_cap)
 
 
 def chat(payload: dict[str, Any]) -> dict[str, Any]:
-    """POST /api/chat sans proxy ; retourne le champ `message`."""
+    """POST /api/chat without proxy; return the `message` field."""
     request = urllib.request.Request(
         URL, data=json.dumps(payload).encode("utf-8"), headers={"Content-Type": "application/json"}
     )
@@ -84,64 +84,64 @@ def chat(payload: dict[str, Any]) -> dict[str, Any]:
         with opener.open(request, timeout=TIMEOUT_S) as response:
             body = json.load(response)
     except urllib.error.HTTPError as exc:
-        raise CompileError(f"Ollama HTTP {exc.code} : {exc.read().decode('utf-8', 'replace').strip()}") from exc
+        raise CompileError(f"Ollama HTTP {exc.code}: {exc.read().decode('utf-8', 'replace').strip()}") from exc
     except (OSError, http.client.HTTPException, ValueError) as exc:
-        raise CompileError(f"Ollama injoignable ou réponse illisible : {exc}") from exc
+        raise CompileError(f"Ollama unreachable or unreadable response: {exc}") from exc
     message = body.get("message") if isinstance(body, dict) else None
     if not isinstance(message, dict):
-        raise CompileError("Réponse Ollama sans champ message.")
+        raise CompileError("Ollama response missing message field.")
     return message
 
 
 def fetch_tags() -> Any:
-    """GET /api/tags sans proxy."""
+    """GET /api/tags without proxy."""
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     with opener.open(TAGS_URL, timeout=5) as response:
         return json.load(response)
 
 
 def verify_digest(expected: str, fetch: Callable[[], Any] = fetch_tags) -> str | None:
-    """Avertissement si le digest du modèle diffère ou reste introuvable ; None sinon ou si désactivé."""
+    """Warn if the model digest differs or is missing; None otherwise or if disabled."""
     if not expected:
         return None
     try:
         actual = next((m.get("digest") for m in fetch()["models"] if m.get("name") == MODEL), None)
     except (OSError, http.client.HTTPException, ValueError, KeyError, TypeError, AttributeError) as exc:
-        return f"Digest non vérifié, /api/tags illisible : {exc}"
+        return f"Digest not verified, /api/tags unreadable: {exc}"
     if not actual:
-        return f"Digest absent de /api/tags pour {MODEL}."
+        return f"Digest missing from /api/tags for {MODEL}."
     if actual != expected.removeprefix("sha256:"):
-        return f"Digest inattendu pour {MODEL} : {actual} (attendu : {expected})."
+        return f"Unexpected digest for {MODEL}: {actual} (expected: {expected})."
     return None
 
 
 def _fold(text: str) -> str:
-    """Minuscules, sans accents, espaces réduits."""
+    """Lowercase, strip accents, collapse whitespace."""
     decomposed = unicodedata.normalize("NFKD", text.lower())
     return " ".join("".join(c for c in decomposed if not unicodedata.combining(c)).split())
 
 
 def lint_brief(prompt: str, brief: dict) -> list[str]:
-    """Signale les incohérences avec la lecture seule, sans rien bloquer."""
+    """Flag inconsistencies with read-only mode, without blocking."""
     if not set(brief["allowed_tools"]) <= READ_ONLY_TOOLS:
         return []
     criteria = brief["acceptance_criteria"]
-    texts = [("demande", prompt), ("role", brief["role"]), ("scope", brief["scope"])]
+    texts = [("prompt", prompt), ("role", brief["role"]), ("scope", brief["scope"])]
     texts += [("inputs", item) for item in brief["inputs"]]
     texts += [("acceptance_criteria", item) for item in criteria]
 
     warnings = []
     for field, text in texts:
         for match in DESTRUCTIVE.finditer(NEGATED_EDIT.sub("", _fold(text))):
-            warnings.append(f"Consigne destructrice ou mutante en lecture seule ({field}) : « {match[0]} ».")
+            warnings.append(f'Destructive or mutating instruction in read-only mode ({field}): "{match[0]}".')
     for text in criteria:
         if UNVERIFIABLE.search(_fold(text)):
-            warnings.append(f"Critère invérifiable en lecture seule : « {text} ».")
+            warnings.append(f'Unverifiable criterion in read-only mode: "{text}".')
     return list(dict.fromkeys(warnings))
 
 
 def _wire_schema(node: Any) -> Any:
-    """Retire ce que le convertisseur en grammaire d'Ollama gère mal (vérifié côté Python)."""
+    """Strip keywords Ollama's grammar converter handles poorly (checked in Python)."""
     if isinstance(node, dict):
         return {k: _wire_schema(v) for k, v in node.items() if k not in ("$schema", "title", "pattern")}
     if isinstance(node, list):
@@ -156,8 +156,8 @@ def _payload(
         "model": MODEL,
         "messages": messages,
         "stream": False,
-        "think": use_tool and think,  # format + think=true échoue (0/6, bench/check_tools.md)
-        "truncate": False,  # erreur explicite plutôt que troncature silencieuse
+        "think": use_tool and think,  # format + think=true fails (0/6, bench/check_tools.md)
+        "truncate": False,  # explicit error rather than silent truncation
         "options": {"num_ctx": num_ctx, "num_predict": NUM_PREDICT, "temperature": TEMPERATURE},
     }
     if use_tool:
@@ -169,7 +169,7 @@ def _payload(
 
 
 def _tool_arguments(message: dict) -> Any:
-    """Arguments du premier appel à emit_agent_brief, sinon None."""
+    """Arguments of the first emit_agent_brief call, otherwise None."""
     for call in message.get("tool_calls") or []:
         function = call.get("function") if isinstance(call, dict) else None
         if isinstance(function, dict) and function.get("name") == TOOL_NAME:
@@ -182,11 +182,11 @@ def _parse_content(message: dict) -> Any:
     try:
         return json.loads(content)
     except json.JSONDecodeError:
-        return content  # sera rejeté comme « pas un objet »
+        return content  # will be rejected as "not an object"
 
 
 def check_brief(brief: Any, schema: dict, allowed_tools: list[str], num_ctx: int) -> list[str]:
-    """Contrat du brief, puis bornes propres au skill."""
+    """Brief contract, then skill-specific bounds."""
     errors = validate.validate_value(brief, schema, "brief")
     if errors:
         return errors
@@ -205,7 +205,7 @@ def compile_brief(
     send: Callable[[dict], dict] = chat,
     think: bool = True,
 ) -> tuple[dict, dict]:
-    """Retourne (brief validé, trace). Au plus : tool call, fallback format, 1 réparation."""
+    """Return (validated brief, trace). At most: tool call, format fallback, 1 repair."""
     body, allowed, num_ctx = load_skill(skill, ctx_cap)
     schema = json.loads(BRIEF_SCHEMA_PATH.read_text(encoding="utf-8"))
 
@@ -230,7 +230,7 @@ def compile_brief(
     try:
         brief = _tool_arguments(send(_payload(messages, wire, num_ctx, use_tool=True, think=think)))
         tool_error = None
-    except CompileError as exc:  # ex. HTTP 500 sur un tool call mal formé
+    except CompileError as exc:  # e.g. HTTP 500 on a malformed tool call
         brief, tool_error = None, str(exc)
     mode = "tool"
     if brief is None:
@@ -255,31 +255,31 @@ def compile_brief(
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Compile une demande en brief de sous-agent.")
+    parser = argparse.ArgumentParser(description="Compiles a prompt into a subagent brief.")
     parser.add_argument("prompt")
     parser.add_argument("--skill", default="agent-brief")
     parser.add_argument(
-        "--ctx-cap", type=int, default=DEFAULT_CTX_CAP, help="plafond de num_ctx (défaut : %(default)s)"
+        "--ctx-cap", type=int, default=DEFAULT_CTX_CAP, help="num_ctx cap (default: %(default)s)"
     )
     parser.add_argument(
-        "--digest", default=PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
+        "--digest", default=PINNED_DIGEST, help="expected model digest; empty string to disable"
     )
     parser.add_argument(
-        "--strict-lint", action="store_true", help=f"sortie {EXIT_LINT} si le lint lève un warning"
+        "--strict-lint", action="store_true", help=f"exit {EXIT_LINT} if lint raises a warning"
     )
     parser.add_argument(
-        "--no-think", action="store_true", help="tool call sans raisonnement (plus rapide)"
+        "--no-think", action="store_true", help="tool call without reasoning (faster)"
     )
     args = parser.parse_args(argv)
     if args.ctx_cap < 512:
-        parser.error("--ctx-cap doit être >= 512")
+        parser.error("--ctx-cap must be >= 512")
     digest_warning = verify_digest(args.digest)
     if digest_warning:
         logging.warning(digest_warning)
     try:
         brief, trace = compile_brief(args.prompt, args.skill, args.ctx_cap, think=not args.no_think)
     except CompileError as exc:
-        print(f"ÉCHEC : {exc}", file=sys.stderr)
+        print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(brief, ensure_ascii=False, indent=2))
     print(f"[compile] {json.dumps(trace, ensure_ascii=False)}", file=sys.stderr)

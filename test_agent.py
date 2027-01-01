@@ -1,4 +1,4 @@
-"""Tests hors ligne de la boucle agentique et de la sandbox (Ollama simulé)."""
+"""Offline tests for the agent loop and sandbox (mocked Ollama)."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ def calls(*pairs: tuple[str, dict]) -> dict:
 
 
 class Sandbox(unittest.TestCase):
-    """root/ contient des fichiers ; secret.txt est à côté, hors racine."""
+    """root/ holds files; secret.txt sits next to it, outside root."""
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -195,10 +195,10 @@ class TestCli(Sandbox):
 
     def test_num_ctx_is_inherited_floored_and_capped(self) -> None:
         cases = (
-            (2048, (), 8192),  # plancher
-            (12000, (), 12000),  # hérité
-            (2048, ("--ctx-cap", "1024"), 1024),  # le plafond l'emporte sur le plancher
-            (2048, ("--num-ctx", "4096"), 4096),  # un choix explicite n'est pas relevé
+            (2048, (), 8192),  # floor
+            (12000, (), 12000),  # inherited
+            (2048, ("--ctx-cap", "1024"), 1024),  # cap overrides floor
+            (2048, ("--num-ctx", "4096"), 4096),  # explicit choice is not raised
             (2048, ("--num-ctx", "99999"), 16384),
         )
         for hint, flags, expected in cases:

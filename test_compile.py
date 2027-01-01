@@ -1,4 +1,4 @@
-"""Tests hors ligne du compilateur (Ollama simulé)."""
+"""Offline tests for the compiler (mocked Ollama)."""
 
 from __future__ import annotations
 
@@ -85,7 +85,7 @@ class TestCompile(unittest.TestCase):
             compiler.compile_brief("audite", send=fake)
 
     def test_skill_allowlist_narrower_than_schema(self) -> None:
-        # prompt-compiler déclare allowed_tools: []
+        # prompt-compiler declares allowed_tools: []
         fake = FakeOllama(tool_reply(BRIEF), {"content": json.dumps(BRIEF)})
         with self.assertRaisesRegex(compiler.CompileError, "hors allowlist"):
             compiler.compile_brief("audite", skill="prompt-compiler", send=fake)
@@ -105,7 +105,7 @@ class TestCompile(unittest.TestCase):
             compiler.compile_brief("audite", ctx_cap=2048, send=fake)
 
     def test_skill_name_cannot_escape_directory(self) -> None:
-        with self.assertRaisesRegex(compiler.CompileError, "invalide"):
+        with self.assertRaisesRegex(compiler.CompileError, "Invalid"):
             compiler.load_skill("../docs/SECURITY")
 
     def test_skill_output_schema_matches_schema_file(self) -> None:
@@ -134,7 +134,7 @@ class TestLint(unittest.TestCase):
         )
         self.assertEqual(brief, BRIEF)
         self.assertEqual(len(trace["warnings"]), 1)
-        self.assertIn("(demande) : « supprimer »", trace["warnings"][0])
+        self.assertIn('(prompt): "supprimer"', trace["warnings"][0])
 
     def test_destructive_brief_text_is_flagged(self) -> None:
         for text in ("Écraser le fichier", "rm -rf build/", "VIDER le cache", "Ecrasez tout"):
@@ -144,7 +144,7 @@ class TestLint(unittest.TestCase):
         for text in ("Les tests passent", "Build OK", "Le service est déployé"):
             warnings = compiler.lint_brief("audite", {**BRIEF, "acceptance_criteria": [text]})
             self.assertEqual(len(warnings), 1, text)
-            self.assertIn("invérifiable", warnings[0])
+            self.assertIn("Unverifiable", warnings[0])
 
     def test_wording_seen_from_the_real_model(self) -> None:
         brief = {
@@ -153,12 +153,12 @@ class TestLint(unittest.TestCase):
             "acceptance_criteria": ["Le répertoire cible est vide après exécution"],
         }
         warnings = compiler.lint_brief("audite", brief)
-        self.assertTrue(any("(role) : « nettoyage »" in w for w in warnings), warnings)
-        self.assertTrue(any("invérifiable" in w for w in warnings), warnings)
+        self.assertTrue(any('(role): "nettoyage"' in w for w in warnings), warnings)
+        self.assertTrue(any("Unverifiable" in w for w in warnings), warnings)
 
 
 class TestCli(unittest.TestCase):
-    """main() de bout en bout : seul le transport HTTP est simulé."""
+    """End-to-end main(): only HTTP transport is mocked."""
 
     def run_main(self, prompt: str, *flags: str) -> tuple[int, str, str, dict]:
         body = json.dumps({"message": tool_reply(BRIEF)}).encode("utf-8")
@@ -179,7 +179,7 @@ class TestCli(unittest.TestCase):
             with self.subTest(prompt=prompt, flags=flags):
                 code, out, err, _ = self.run_main(prompt, *flags)
                 self.assertEqual(code, expected)
-                self.assertEqual(json.loads(out), BRIEF)  # stdout = le brief, rien d'autre
+                self.assertEqual(json.loads(out), BRIEF)  # stdout = brief only
                 trace = json.loads(err.removeprefix("[compile] "))
                 self.assertEqual(bool(trace["warnings"]), prompt == "supprime tout")
 
@@ -197,16 +197,16 @@ class TestDigest(unittest.TestCase):
         expected = compiler.PINNED_DIGEST
         self.assertIsNone(compiler.verify_digest(expected, lambda: self.tags(expected)))
         self.assertIsNone(compiler.verify_digest("sha256:" + expected, lambda: self.tags(expected)))
-        self.assertIsNone(compiler.verify_digest("", lambda: self.fail("aucun appel attendu")))
+        self.assertIsNone(compiler.verify_digest("", lambda: self.fail("no call expected")))
 
     def test_mismatch_absent_and_offline_warn(self) -> None:
         def offline() -> dict:
             raise OSError("connexion refusée")
 
         cases = (
-            (lambda: self.tags("0" * 64), "inattendu"),
-            (lambda: {"models": []}, "absent"),
-            (offline, "non vérifié"),
+            (lambda: self.tags("0" * 64), "Unexpected"),
+            (lambda: {"models": []}, "missing"),
+            (offline, "not verified"),
         )
         for fetch, message in cases:
             self.assertIn(message, compiler.verify_digest(compiler.PINNED_DIGEST, fetch))

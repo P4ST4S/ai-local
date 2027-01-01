@@ -1,4 +1,4 @@
-"""Tests hors ligne du harness (compile.py et agent.py simulés)."""
+"""Offline tests for the harness (mocked compile.py and agent.py)."""
 
 from __future__ import annotations
 
@@ -66,7 +66,7 @@ class TestHarness(unittest.TestCase):
     def test_final_is_completed(self) -> None:
         out = self.run_main("q", "--json", run=self.agent_reply("final", 2, "ok"))[1]
         self.assertEqual((json.loads(out)["status"], json.loads(out)["needs_verification"]), ("completed", False))
-        self.assertIn("needs_verification : non", self.run_main("q", run=self.agent_reply("final", 2, "ok"))[1])
+        self.assertIn("needs_verification: no", self.run_main("q", run=self.agent_reply("final", 2, "ok"))[1])
 
     def test_citations_are_checked_against_root(self) -> None:
         answer = (
@@ -89,14 +89,14 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(self.run_main("q", run=run)[3].call_args.args[0][4:], ["--no-strict-lint", "--", "q"])
 
     def test_refusal_and_failure_without_log(self) -> None:
-        for code, line, status in ((3, "REFUS : warnings", "lint_refused"), (1, "ÉCHEC : Ollama", "error")):
+        for code, line, status in ((3, "REFUSED: warnings", "lint_refused"), (1, "FAILED: Ollama", "error")):
             got, out, _, _ = self.run_main("q", "--json", run=self.reply(code, stderr=f"[lint] w\n{line}\n"))
             report = json.loads(out)
             self.assertEqual((got, report["status"], report["turns"]), (code, status, 0))
             self.assertEqual((report["needs_verification"], report["error"], report["warnings"]), (True, line, ["[lint] w"]))
 
     def test_contract_with_real_agent(self) -> None:
-        """agent.py réel, modèle et compilation simulés : le format de trace reste lisible."""
+        """Real agent.py, mocked model and compilation: trace format stays readable."""
 
         def run(command: list[str], **_: object) -> subprocess.CompletedProcess:
             out, err = io.StringIO(), io.StringIO()
@@ -122,7 +122,7 @@ class TestHarness(unittest.TestCase):
             "verified_refs": ["src/a.py:1\x1b[31m"],
             "unverified_refs": ["bad.py:9\r"],
             "warnings": ["[lint] note\x1b[32m\nsuite", "WARNING: digest"],
-            "error": "ÉCHEC\x1b[0m",
+            "error": "FAILED\x1b[0m",
             "log": "/tmp/log.jsonl",
         }
         env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
@@ -133,16 +133,16 @@ class TestHarness(unittest.TestCase):
         self.assertEqual(
             lines,
             [
-                "statut             : error (code 1)",
-                "needs_verification : oui",
-                "tours              : 1",
-                "citations          : 1 existante(s), 1 non vérifiée(s)",
+                "status            : error (code 1)",
+                "needs_verification: yes",
+                "turns             : 1",
+                "citations         : 1 existing, 1 unverified",
                 f"{ui_term.STYLES['ok']}  ok src/a.py:1\\x1b[31m{ui_term.RESET}",
                 f"{ui_term.STYLES['warning']}  ?? bad.py:9\\r{ui_term.RESET}",
                 f"{ui_term.STYLES['warning']}[lint] note\\x1b[32m\\nsuite{ui_term.RESET}",
                 f"{ui_term.STYLES['warning']}WARNING: digest{ui_term.RESET}",
-                f"{ui_term.STYLES['error']}erreur             : ÉCHEC\\x1b[0m{ui_term.RESET}",
-                "journal            : /tmp/log.jsonl",
+                f"{ui_term.STYLES['error']}error             : FAILED\\x1b[0m{ui_term.RESET}",
+                "log               : /tmp/log.jsonl",
                 "",
                 "réponse brute",
             ],
@@ -158,7 +158,7 @@ class TestHarness(unittest.TestCase):
             "verified_refs": ["src/a.py:1"],
             "unverified_refs": ["bad.py:9"],
             "warnings": ["[lint] w", "WARNING: d"],
-            "error": "ÉCHEC",
+            "error": "FAILED",
             "log": None,
         }
         base_env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
@@ -169,7 +169,7 @@ class TestHarness(unittest.TestCase):
             self.assertNotIn("\033", harness.render(report))
         tty = _FakeTTY()
         err = io.StringIO()
-        reply = self.reply(1, stdout="Voir src/a.py:1", stderr="[lint] w\nÉCHEC : Ollama\n")
+        reply = self.reply(1, stdout="Voir src/a.py:1", stderr="[lint] w\nFAILED: Ollama\n")
         with mock.patch.dict(os.environ, base_env, clear=True), mock.patch("harness.subprocess.run", side_effect=reply):
             with redirect_stdout(tty), redirect_stderr(err):
                 code = harness.main(["ask", "--root", str(self.root), "--no-color", "q"])
@@ -181,7 +181,7 @@ class TestHarness(unittest.TestCase):
             with redirect_stdout(tty_json), redirect_stderr(io.StringIO()):
                 harness.main(["ask", "--root", str(self.root), "--json", "q"])
         self.assertNotIn("\033", tty_json.getvalue())
-        self.assertEqual(json.loads(tty_json.getvalue())["error"], "ÉCHEC : Ollama")
+        self.assertEqual(json.loads(tty_json.getvalue())["error"], "FAILED: Ollama")
 
 
 if __name__ == "__main__":

@@ -1,10 +1,10 @@
-"""Boucle agentique en lecture seule : brief → tool calls → réponse (Ollama local, stdlib).
+"""Read-only agent loop: brief -> tool calls -> answer (local Ollama, stdlib).
 
-Usage : python3 agent.py --root DIR ("demande" | --brief brief.json) [--max-steps 5]
-                         [--num-ctx N] [--ctx-cap 16384] [--no-think] [--no-strict-lint]
+Usage: python3 agent.py --root DIR ("prompt" | --brief brief.json) [--max-steps 5]
+                        [--num-ctx N] [--ctx-cap 16384] [--no-think] [--no-strict-lint]
 
-Codes de sortie : 0 réponse finale, 1 échec (compilation, brief, Ollama, réponse vide),
-2 usage, 3 brief refusé par le lint, 4 arrêt sans réponse (max_steps ou erreur répétée).
+Exit codes: 0 final answer, 1 failure (compilation, brief, Ollama, empty answer),
+2 usage, 3 brief rejected by lint, 4 stopped without answer (max_steps or repeated error).
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ import tools_ro
 DEFAULT_MAX_STEPS = 5
 HARD_MAX_STEPS = 10
 MAX_CALLS_PER_STEP = 5
-MIN_NUM_CTX = 8192  # plancher du max_ctx_hint hérité : 2048 ne tient pas deux tours
+MIN_NUM_CTX = 8192  # floor of inherited max_ctx_hint: 2048 cannot fit two turns
 LOG_DIR = compiler.ROOT / "logs"
 EXIT_CODES = {"final": 0, "forced_final": 0, "empty_answer": 1, "model_error": 1, "max_steps": 4, "repeated_error": 4}
 
@@ -49,7 +49,7 @@ def log_turn(
     error: str | None = None,
     **extra: Any,
 ) -> None:
-    """Ajoute une ligne JSONL. Seule la taille de la sortie est écrite, jamais son contenu."""
+    """Append a JSONL line. Only the output size is written, never its content."""
     text = json.dumps(args, ensure_ascii=False)
     record = {
         "step": step,
@@ -76,7 +76,7 @@ def run_agent(
     think: bool = True,
     send: Callable[[dict], dict] | None = None,
 ) -> tuple[str, str]:
-    """Retourne (motif d'arrêt, réponse finale ou message d'erreur)."""
+    """Return (stop reason, final answer or error message)."""
     send = send or compiler.chat
     allowed = brief["allowed_tools"]
     mission = f"Mission (brief JSON) :\n{json.dumps(brief, ensure_ascii=False)}"
@@ -87,7 +87,7 @@ def run_agent(
 
     limit = min(max_steps, HARD_MAX_STEPS)
     for step in range(1, limit + 1):
-        # Dernier tour : outils retirés, pour obtenir une réponse au lieu d'une lecture de plus.
+        # Last turn: tools removed to force an answer instead of another read.
         forced = step == limit > 1
         offered = [] if forced else allowed
         if forced:
@@ -133,8 +133,8 @@ def run_agent(
                 status = "blocked" if isinstance(exc, tools_ro.ToolDenied) else "error"
                 output = error = str(exc)
             log_turn(log_path, step, status, started, output, name, args, error)
-            # ponytail: chaque sortie est plafonnée à num_ctx caractères (~un quart de la fenêtre) ;
-            # sans compaction, un long enchaînement finit en erreur explicite (truncate: false).
+            # ponytail: each output is capped at num_ctx chars (~one quarter of the window);
+            # without compaction, a long chain ends with an explicit error (truncate: false).
             messages.append({"role": "tool", "tool_name": name, "content": output})
 
             failure = None if status == "ok" else json.dumps([name, args], sort_keys=True)
@@ -148,50 +148,50 @@ def run_agent(
 
 
 def load_brief(path: Path) -> dict:
-    """Lit un brief et le revalide contre le schéma."""
+    """Read a brief and revalidate it against the schema."""
     try:
         brief = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
-        raise compiler.CompileError(f"Brief illisible : {exc}") from exc
+        raise compiler.CompileError(f"Unreadable brief: {exc}") from exc
     schema = json.loads(compiler.BRIEF_SCHEMA_PATH.read_text(encoding="utf-8"))
     errors = compiler.validate.validate_value(brief, schema, "brief")
     if errors:
-        raise compiler.CompileError("Brief invalide : " + " ; ".join(errors))
+        raise compiler.CompileError("Invalid brief: " + "; ".join(errors))
     return brief
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Exécute un brief en lecture seule.")
-    parser.add_argument("prompt", nargs="?", help="demande brute, compilée par compile.py")
-    parser.add_argument("--brief", type=Path, help="brief JSON produit par compile.py")
-    parser.add_argument("--root", type=Path, required=True, help="seul répertoire lisible par les outils")
+    parser = argparse.ArgumentParser(description="Runs a brief in read-only mode.")
+    parser.add_argument("prompt", nargs="?", help="raw prompt, compiled by compile.py")
+    parser.add_argument("--brief", type=Path, help="JSON brief produced by compile.py")
+    parser.add_argument("--root", type=Path, required=True, help="only directory readable by tools")
     parser.add_argument(
         "--max-steps",
         type=int,
         default=DEFAULT_MAX_STEPS,
-        help=f"tours de modèle (défaut : %(default)s, plafond : {HARD_MAX_STEPS})",
+        help=f"model turns (default: %(default)s, cap: {HARD_MAX_STEPS})",
     )
-    parser.add_argument("--num-ctx", type=int, help=f"défaut : max_ctx_hint du brief, au moins {MIN_NUM_CTX}")
+    parser.add_argument("--num-ctx", type=int, help=f"default: brief max_ctx_hint, at least {MIN_NUM_CTX}")
     parser.add_argument(
-        "--ctx-cap", type=int, default=compiler.DEFAULT_CTX_CAP, help="plafond de num_ctx (défaut : %(default)s)"
+        "--ctx-cap", type=int, default=compiler.DEFAULT_CTX_CAP, help="num_ctx cap (default: %(default)s)"
     )
-    parser.add_argument("--no-think", action="store_true", help="sans raisonnement (plus rapide)")
+    parser.add_argument("--no-think", action="store_true", help="disable reasoning (faster)")
     parser.add_argument(
-        "--no-strict-lint", action="store_true", help="exécuter malgré les warnings (faux positif vérifié)"
+        "--no-strict-lint", action="store_true", help="run despite warnings (reviewed false positive)"
     )
     parser.add_argument(
-        "--digest", default=compiler.PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
+        "--digest", default=compiler.PINNED_DIGEST, help="expected model digest; empty string to disable"
     )
-    parser.add_argument("--log-dir", type=Path, default=LOG_DIR, help="défaut : %(default)s")
+    parser.add_argument("--log-dir", type=Path, default=LOG_DIR, help="default: %(default)s")
     args = parser.parse_args(argv)
     if (args.prompt is None) == (args.brief is None):
-        parser.error("fournir soit une demande, soit --brief")
+        parser.error("provide either a prompt or --brief")
     if not args.root.is_dir():
-        parser.error(f"--root n'est pas un répertoire : {args.root}")
+        parser.error(f"--root is not a directory: {args.root}")
     if args.max_steps < 1:
-        parser.error("--max-steps doit être >= 1")
+        parser.error("--max-steps must be >= 1")
     if args.ctx_cap < 512 or (args.num_ctx is not None and args.num_ctx < 512):
-        parser.error("--num-ctx et --ctx-cap doivent être >= 512")
+        parser.error("--num-ctx and --ctx-cap must be >= 512")
 
     digest_warning = compiler.verify_digest(args.digest)
     if digest_warning:
@@ -202,7 +202,7 @@ def main(argv: list[str] | None = None) -> int:
         else:
             brief, _ = compiler.compile_brief(args.prompt, ctx_cap=args.ctx_cap, think=not args.no_think)
     except compiler.CompileError as exc:
-        print(f"ÉCHEC : {exc}", file=sys.stderr)
+        print(f"FAILED: {exc}", file=sys.stderr)
         return 1
     print(f"[brief] {json.dumps(brief, ensure_ascii=False)}", file=sys.stderr)
 
@@ -210,7 +210,7 @@ def main(argv: list[str] | None = None) -> int:
     for warning in warnings:
         print(f"[lint] {warning}", file=sys.stderr)
     if warnings and not args.no_strict_lint:
-        print("REFUS : warnings de lint (--no-strict-lint pour passer outre après relecture).", file=sys.stderr)
+        print("REFUSED: lint warnings (--no-strict-lint to override after review).", file=sys.stderr)
         return compiler.EXIT_LINT
 
     num_ctx = min(args.num_ctx or max(brief["max_ctx_hint"], MIN_NUM_CTX), args.ctx_cap)
