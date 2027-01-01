@@ -5,6 +5,9 @@ from __future__ import annotations
 import io
 import json
 import os
+import platform
+import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -74,7 +77,10 @@ class TestApproval(Base):
             self.assertEqual(self.turn(session)[0], "final")
         run.assert_not_called()
         self.assertEqual(self.text(), "x = 1\ny = 1\n")
-        self.assertEqual([t["function"]["name"] for t in self.fake.payloads[0]["tools"]], ["Read", "Grep", "Glob"])
+        self.assertEqual(
+            [t["function"]["name"] for t in self.fake.payloads[0]["tools"]],
+            ["Read", "Grep", "Glob", "Outline"],
+        )
         first, second, last = self.records()
         for record in (first, second):
             self.assertEqual((record["status"], record["approved"], record["approval_mode"]),
@@ -871,6 +877,261 @@ class TestSlashMenu(Base):
                     self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "ok")
                 mock_input.assert_called_once_with("\n" + ui_term.PROMPT)
                 self.assertEqual(stdout.getvalue(), "")
+
+
+class TestReadToolsAndCompression(Base):
+    """Tests de garde de chemin, Clock, EnvInfo, Outline et compression de sortie."""
+
+    def test_is_dotenv_casefolded(self) -> None:
+        for parts in ((".env",), (".ENV",), (".Env.local",), ("sub", ".env.prod")):
+            with self.subTest(parts=parts, expected=True):
+                self.assertTrue(tools_ro.is_dotenv(parts))
+        for parts in ((), ("a.py",), (".envrc",), ("foo.env",), ("sub", "env")):
+            with self.subTest(parts=parts, expected=False):
+                self.assertFalse(tools_ro.is_dotenv(parts))
+
+    def test_dotenv_and_in_root_symlinks_are_blocked_or_hidden(self) -> None:
+        (self.root / ".env").write_text("SECRET_TOKEN=xyz\n", encoding="utf-8")
+        (self.root / ".env.local").write_text("LOCAL_TOKEN=abc\n", encoding="utf-8")
+        (self.root / "env_link").symlink_to(self.root / ".env")
+        (self.root / "a_link.py").symlink_to(self.root / "a.py")
+        (self.root / "sub").mkdir()
+        (self.root / "sub" / "real.py").write_text("marqueur = 1\n", encoding="utf-8")
+        (self.root / "sub_link").symlink_to(self.root / "sub")
+        (self.root / "sub_env_dir").mkdir()
+        (self.root / "sub_env_dir" / "nested_link").symlink_to(self.root / ".env")
+
+        for tool_name, args in (
+            ("Read", {"path": ".env"}),
+            ("Read", {"path": ".ENV"}),
+            ("Read", {"path": ".env.local"}),
+            ("Read", {"path": "env_link"}),
+            ("Read", {"path": "a_link.py"}),
+            ("Read", {"path": "sub_link/real.py"}),
+            ("Grep", {"pattern": "SECRET_TOKEN", "path": ".env"}),
+            ("Grep", {"pattern": "SECRET_TOKEN", "path": "env_link"}),
+            ("Grep", {"pattern": "marqueur", "path": "sub_link"}),
+            ("Glob", {"pattern": "*", "path": "sub_link"}),
+            ("Outline", {"path": ".env"}),
+            ("Outline", {"path": "a_link.py"}),
+        ):
+            with self.subTest(tool=tool_name, args=args), self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+                tools_ro.run_tool(self.root, list(tools_ro.TOOLS), tool_name, args, 2000)
+
+        # allow_dotenv autorise .env direct mais refuse toujours un symlink vers .env
+        self.assertEqual(tools_ro.resolve_safe(self.root, ".env", allow_dotenv=True), self.root / ".env")
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            tools_ro.resolve_safe(self.root, "env_link", allow_dotenv=True)
+
+        # Les parcours ne révèlent ni .env ni les symlinks internes
+        self.assertEqual(tools_ro.grep(self.root, 2000, "SECRET_TOKEN"), "(aucune correspondance)")
+        self.assertEqual(tools_ro.grep(self.root, 2000, "LOCAL_TOKEN"), "(aucune correspondance)")
+        self.assertEqual(tools_ro.grep(self.root, 2000, "marqueur"), "sub/real.py:1: marqueur = 1")
+        for pattern in ("**/*", "*", ".*", "sub_link/*", "sub_env_dir/*"):
+            with self.subTest(pattern=pattern):
+                listed = tools_ro.glob(self.root, 2000, pattern)
+                for hidden in (".env", "env_link", "a_link.py", "sub_link", "nested_link"):
+                    self.assertNotIn(hidden, listed)
+
+    def test_bench_ai_local_and_logs_skipped_by_default_and_reachable(self) -> None:
+        for directory in ("bench", ".ai-local", "logs"):
+            (self.root / directory).mkdir()
+            (self.root / directory / "note.py").write_text("def marqueur():\n    pass\n", encoding="utf-8")
+
+        listed = tools_ro.glob(self.root, 2000, "**/*")
+        found = tools_ro.grep(self.root, 2000, "marqueur")
+        outlined = tools_ro.outline(self.root, 2000)
+        for directory in ("bench", ".ai-local", "logs"):
+            self.assertNotIn(directory, listed)
+            self.assertNotIn(directory, found)
+            self.assertNotIn(directory, outlined)
+
+        for directory in ("bench", ".ai-local", "logs"):
+            with self.subTest(directory=directory):
+                self.assertEqual(tools_ro.glob(self.root, 2000, "**/*", directory), f"{directory}/note.py")
+                self.assertEqual(tools_ro.glob(self.root, 2000, f"{directory}/**/*"), f"{directory}/note.py")
+                self.assertIn(f"{directory}/note.py:1:", tools_ro.grep(self.root, 2000, "marqueur", directory))
+                self.assertIn("def marqueur", tools_ro.outline(self.root, 2000, f"{directory}/note.py"))
+
+    def test_clock_and_env_info(self) -> None:
+        now_text = tools_ro.clock()
+        self.assertRegex(
+            now_text,
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:[+-]\d{2}:\d{2}|Z) "
+            r"\((?:lundi|mardi|mercredi|jeudi|vendredi|samedi|dimanche)\)$",
+        )
+
+        with mock.patch.dict(os.environ, {"FAKE_API_SECRET": "topsecret123"}):
+            info = tools_ro.env_info(self.root, mode="read-only", modele="local")
+        lines = dict(line.split(" : ", 1) for line in info.splitlines())
+        self.assertEqual(lines["os"], f"{platform.system()} {platform.release()}")
+        self.assertEqual(lines["architecture"], platform.machine())
+        self.assertEqual(lines["python"], platform.python_version())
+        self.assertEqual(lines["racine"], str(self.root))
+        self.assertEqual(lines["mode"], "read-only")
+        self.assertEqual(lines["modele"], "local")
+        self.assertNotIn("FAKE_API_SECRET", info)
+        self.assertNotIn("topsecret123", info)
+        if platform.node():
+            self.assertNotIn(platform.node(), info)
+        for user_key in ("USER", "LOGNAME"):
+            user = os.environ.get(user_key)
+            if user and len(user) > 3 and user not in str(self.root):
+                self.assertNotIn(user, info)
+
+    def test_outline_python_typescript_and_directory(self) -> None:
+        (self.root / "mod.py").write_text(
+            "import os\n"
+            "from pathlib import Path\n\n"
+            "class Service:\n"
+            "    def start(self):\n"
+            "        def nested_in_method():\n"
+            "            pass\n"
+            "    async def stop(self):\n"
+            "        pass\n\n"
+            "async def fetch():\n"
+            "    def nested_in_func():\n"
+            "        pass\n",
+            encoding="utf-8",
+        )
+        py_out = tools_ro.outline(self.root, 2000, "mod.py")
+        for expected in (
+            "1: import os",
+            "2: from pathlib import Path",
+            "4: class Service",
+            "5:   def start",
+            "8:   async def stop",
+            "11: async def fetch",
+        ):
+            self.assertIn(expected, py_out)
+        self.assertNotIn("nested_in_method", py_out)
+        self.assertNotIn("nested_in_func", py_out)
+
+        (self.root / "app.ts").write_text(
+            "import { x } from './x';\n"
+            "export interface User { id: string }\n"
+            "type Id = string;\n"
+            "enum Role { Admin }\n"
+            "class Store {}\n"
+            "function helper() {}\n"
+            "export const run = async (id: Id): Promise<void> => {\n"
+            "  const inner = () => 1;\n"
+            "};\n"
+            "const localArrow = (n: number) => n + 1;\n",
+            encoding="utf-8",
+        )
+        ts_out = tools_ro.outline(self.root, 2000, "app.ts")
+        for expected in (
+            "1: import { x } from './x';",
+            "2: export interface User",
+            "3: type Id = string;",
+            "4: enum Role { Admin }",
+            "5: class Store {}",
+            "6: function helper() {}",
+            "7: export const run = async",
+            "10: const localArrow = (n: number) => n + 1;",
+        ):
+            self.assertIn(expected, ts_out)
+        self.assertNotIn("inner", ts_out)
+
+        (self.root / "bad.py").write_text("def broken(:\n    pass\n", encoding="utf-8")
+        (self.root / "bin.py").write_bytes(b"\x00\x01\x02")
+        (self.root / "notes.md").write_text("# titre\n", encoding="utf-8")
+        full_dir_out = tools_ro.outline(self.root, 4000)
+        for expected in ("a.py:", "mod.py:", "app.ts:", "bad.py:", "(syntaxe invalide, ligne 1)"):
+            self.assertIn(expected, full_dir_out)
+        self.assertNotIn("bin.py", full_dir_out)
+        self.assertNotIn("notes.md", full_dir_out)
+
+        (self.root / "big.py").write_text("x" * 64, encoding="utf-8")
+        with mock.patch.object(tools_ro, "MAX_FILE_BYTES", 20):
+            sized_out = tools_ro.outline(self.root, 4000)
+        self.assertIn("a.py:", sized_out)
+        self.assertNotIn("big.py", sized_out)
+
+        capped = tools_ro.outline(self.root, 40, "mod.py")
+        self.assertIn("[tronqué :", capped)
+
+        with self.assertRaisesRegex(tools_ro.ToolError, "non prise en charge"):
+            tools_ro.outline(self.root, 2000, "notes.md")
+
+    def test_specs_and_tools_registration(self) -> None:
+        self.assertEqual(set(tools_ro.TOOLS), {"Read", "Grep", "Glob", "Outline"})
+        for name in ("Clock", "EnvInfo", "Outline"):
+            self.assertIn(name, tools_ro.SPECS)
+            self.assertEqual(tools_ro.SPECS[name]["function"]["parameters"]["required"], [])
+        self.assertEqual(tools_ro.SPECS["Clock"]["function"]["parameters"]["properties"], {})
+        self.assertEqual(tools_ro.SPECS["EnvInfo"]["function"]["parameters"]["properties"], {})
+        self.assertIn("path", tools_ro.SPECS["Outline"]["function"]["parameters"]["properties"])
+        for denied in ("Clock", "EnvInfo"):
+            with self.assertRaises(tools_ro.ToolDenied):
+                tools_ro.run_tool(self.root, [denied], denied, {}, 1000)
+
+    def test_compress_output_short_long_huge_line_and_mode(self) -> None:
+        # Sortie courte : inchangée, aucun fichier créé
+        short = "ligne 1\nligne 2\n"
+        short_path = self.tmp / "archive" / "short.log"
+        self.assertEqual(tools_ro.compress_output(short, short_path), short)
+        self.assertFalse(short_path.exists())
+        self.assertFalse(short_path.parent.exists())
+
+        # Sortie longue avec erreurs au milieu
+        rows = [f"ligne {i:03d}" for i in range(1, 201)]
+        rows[49] = "ERROR: connexion interrompue"
+        rows[79] = "échec de la validation"
+        rows[109] = "Traceback (most recent call last):"
+        rows[129] = "Exception: boom"
+        rows[139] = "Fail check"
+        rows[149] = "Erreur critique"
+        long_text = "\n".join(rows) + "\n"
+        long_path = self.tmp / "nested" / "out.log"
+        summary = tools_ro.compress_output(long_text, long_path)
+
+        self.assertTrue(long_path.exists())
+        self.assertEqual(long_path.read_text(encoding="utf-8"), long_text)
+        self.assertEqual(stat.S_IMODE(long_path.stat().st_mode), 0o600)
+        self.assertLessEqual(len(summary), 8000)
+        lines = summary.splitlines()
+        self.assertEqual(
+            lines[0],
+            f"[compressé : 200 lignes, {len(long_text)} caractères ; sortie complète : {long_path} "
+            "(Read avec offset/limit)]",
+        )
+        self.assertIn("ligne 001", summary)
+        self.assertIn("ligne 020", summary)
+        self.assertIn("50: ERROR: connexion interrompue", summary)
+        self.assertIn("80: échec de la validation", summary)
+        self.assertIn("110: Traceback (most recent call last):", summary)
+        self.assertIn("130: Exception: boom", summary)
+        self.assertIn("140: Fail check", summary)
+        self.assertIn("150: Erreur critique", summary)
+        self.assertIn("ligne 171", summary)
+        self.assertIn("ligne 200", summary)
+        self.assertIn("[…]", summary)
+        # Pas de doublons entre parties
+        self.assertEqual(summary.count("ligne 001"), 1)
+        self.assertEqual(summary.count("ligne 200"), 1)
+        self.assertEqual(summary.count("ERROR: connexion interrompue"), 1)
+
+        # Une seule ligne énorme
+        huge_line = "A" * 20000
+        huge_path = self.tmp / "nested" / "huge.log"
+        huge_summary = tools_ro.compress_output(huge_line, huge_path)
+        self.assertEqual(huge_path.read_text(encoding="utf-8"), huge_line)
+        self.assertLessEqual(len(huge_summary), 8000)
+        huge_lines = huge_summary.splitlines()
+        self.assertEqual(len(huge_lines), 2)
+        self.assertEqual(huge_lines[1], "A" * 300)
+
+        # Beaucoup de lignes longues (> 8000 caractères potentiels) : en-tête et fin prioritaires
+        wide_rows = [f"{i:03d}:" + ("x" * 400) for i in range(1, 151)]
+        wide_path = self.tmp / "nested" / "wide.log"
+        wide_summary = tools_ro.compress_output("\n".join(wide_rows), wide_path)
+        self.assertLessEqual(len(wide_summary), 8000)
+        self.assertTrue(wide_summary.startswith("[compressé : 150 lignes,"))
+        self.assertIn("150:" + ("x" * 296), wide_summary)
+        self.assertTrue(all(len(line) <= 300 for line in wide_summary.splitlines()[1:]))
+        self.assertEqual(re.findall(r"150:", wide_summary), ["150:"])
 
 
 if __name__ == "__main__":
