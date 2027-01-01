@@ -1,7 +1,7 @@
-"""Outils ApplyPatch et RunTest, confinés sous une racine (stdlib uniquement).
+"""ApplyPatch and RunTest tools, confined under a root (stdlib only).
 
-L'écriture est bornée par les chemins. L'exécution ne l'est PAS : un test lancé par RunTest exécute
-le code du projet, y compris celui qu'ApplyPatch vient d'écrire, avec les droits de l'utilisateur.
+Writes are bounded by path. Execution is NOT: a test launched by RunTest runs
+the project code, including code ApplyPatch just wrote, with the user's rights.
 """
 
 from __future__ import annotations
@@ -25,7 +25,7 @@ import tools_ro
 from tools_ro import ToolDenied, ToolError
 
 DEFAULT_ALLOWLIST = [["python3", "-m", "unittest"]]
-FLAG = re.compile(r"-[A-Za-z]|--[a-z][a-z-]*")  # ni « -s/chemin » ni « --option=valeur »
+FLAG = re.compile(r"-[A-Za-z]|--[a-z][a-z-]*")  # neither "-s/path" nor "--option=value"
 GIT_TIMEOUT_S = 10
 STATE_DIR = ".ai-local"
 TASKS_FILE = "tasks.json"
@@ -68,14 +68,14 @@ _SECRET_PATTERNS = (
 
 class Change(NamedTuple):
     path: Path
-    before: bytes | None  # None : fichier créé
+    before: bytes | None  # None: created file
     after: bytes
 
 
 def check_target(root: Path, path: str, allow_dotenv: bool, log_dir: Path | None = None) -> Path:
-    """Chemin inscriptible : sous `root`, sans lien symbolique, hors .git, .ai-local, .env* et journaux."""
+    """Writable path: under `root`, no symlinks, outside .git, .ai-local, .env*, and logs."""
     target = tools_ro.resolve_safe(root, path, allow_dotenv=allow_dotenv)
-    # nom demandé ET cible réelle ; casefold car APFS ignore la casse par défaut
+    # requested name AND real target; casefold since APFS is case-insensitive by default
     parts = [p.casefold() for p in (*Path(path).parts, *target.relative_to(root).parts)]
     if ".git" in parts:
         raise ToolError(f"Écriture refusée dans .git : {path!r}")
@@ -103,7 +103,7 @@ def _decode(path: Path, data: bytes) -> str:
 
 
 def _parse_diff(diff: str) -> list[tuple[str, bool, list[tuple[list[str], list[str]]]]]:
-    """(chemin, création, hunks) ; les numéros de ligne des « @@ » sont ignorés (souvent faux)."""
+    """(path, creating, hunks); "@@" line numbers are ignored (often wrong)."""
     lines = diff.rstrip("\n").split("\n")
     files: list[tuple[str, bool, list]] = []
     hunks: list | None = None
@@ -111,7 +111,7 @@ def _parse_diff(diff: str) -> list[tuple[str, bool, list[tuple[list[str], list[s
     while index < len(lines):
         line = lines[index]
         header = lines[index : index + 3]
-        # les trois lignes : « --- x » seul peut être la suppression d'une ligne « -- x » dans un hunk
+        # all three lines: "--- x" alone could be removing a "-- x" line inside a hunk
         if len(header) == 3 and all(map(str.startswith, header, ("--- ", "+++ ", "@@"))):
             old, new = (row[4:].split("\t")[0].strip() for row in header[:2])
             if new == "/dev/null":
@@ -160,7 +160,7 @@ def _apply_hunks(name: str, text: str, hunks: list[tuple[list[str], list[str]]])
 
 
 def plan_patch(root: Path, args: Any, allow_dotenv: bool = False, log_dir: Path | None = None) -> list[Change]:
-    """Calcule les écritures sans rien toucher ; `args` : {diff} ou {path, old, new}."""
+    """Compute writes without touching disk; `args`: {diff} or {path, old, new}."""
     if not isinstance(args, dict) or not all(isinstance(v, str) for v in args.values()):
         raise ToolError("Arguments invalides : un objet de chaînes est attendu.")
     changes: dict[Path, Change] = {}
@@ -209,7 +209,7 @@ def plan_patch(root: Path, args: Any, allow_dotenv: bool = False, log_dir: Path 
 
 
 def preview(root: Path, changes: list[Change]) -> str:
-    """Diff de ce qui sera réellement écrit (et non les arguments du modèle)."""
+    """Diff of what will actually be written (not the model's arguments)."""
     rows: list[str] = []
     for change in changes:
         name = str(change.path.relative_to(root))
@@ -222,7 +222,7 @@ def preview(root: Path, changes: list[Change]) -> str:
 
 
 def _write(path: Path, data: bytes) -> None:
-    """Écriture atomique : un lien physique vers l'extérieur est rompu, pas modifié."""
+    """Atomic write: a hard link pointing outside is broken, not modified."""
     path.parent.mkdir(parents=True, exist_ok=True)
     mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
     handle, temp = tempfile.mkstemp(dir=path.parent, prefix=".cli-")
@@ -236,7 +236,7 @@ def _write(path: Path, data: bytes) -> None:
 
 
 def git(root: Path, *args: str) -> str | None:
-    """Sortie d'une commande git de lecture, ou None (hors dépôt, git absent, délai)."""
+    """Output of a read-only git command, or None (outside repo, missing git, timeout)."""
     command = ["git", "--no-optional-locks", "-c", "core.fsmonitor=false", "-C", str(root), *args]
     try:
         proc = subprocess.run(command, capture_output=True, encoding="utf-8", errors="replace", timeout=GIT_TIMEOUT_S)
@@ -246,7 +246,7 @@ def git(root: Path, *args: str) -> str | None:
 
 
 def apply_changes(root: Path, changes: list[Change], max_chars: int) -> str:
-    """Écrit, relit, puis rapporte ce que git voit."""
+    """Write, read back, then report what git sees."""
     try:
         if any(_current(c.path) != c.before for c in changes):
             raise ToolError("Fichier modifié depuis la préparation du patch : relis-le et recommence.")
@@ -267,15 +267,15 @@ def apply_changes(root: Path, changes: list[Change], max_chars: int) -> str:
 
 
 def touched(changes: list[Change]) -> bool:
-    """Vrai si au moins une des écritures prévues est sur le disque."""
+    """True if at least one planned write is on disk."""
     return any(_current(c.path) == c.after for c in changes)
 
 
 def undo(changes: list[Change]) -> None:
-    """Restaure l'état d'avant un patch ; refuse d'écraser une modification faite depuis."""
+    """Restore the state before a patch; refuse to overwrite changes made since."""
     for change in changes:
         if _current(change.path) not in (change.after, change.before):
-            raise ToolError(f"{change.path.name!r} a changé depuis le patch : annulation refusée.")
+            raise ToolError(f"{change.path.name!r} changed since the patch: undo refused.")
     for change in reversed(changes):
         if change.before is None:
             change.path.unlink(missing_ok=True)
@@ -284,7 +284,7 @@ def undo(changes: list[Change]) -> None:
 
 
 def plan_test(root: Path, args: Any, allowlist: list[list[str]]) -> list[str]:
-    """Retourne l'argv autorisé : préfixe de l'allowlist, puis drapeaux simples et chemins sous la racine."""
+    """Return the allowed argv: allowlist prefix, then simple flags and paths under root."""
     command = args.get("command") if isinstance(args, dict) else None
     if not isinstance(command, str):
         raise ToolError("Arguments invalides : « command » (chaîne) est attendu.")
@@ -315,8 +315,8 @@ def _tail(stream: Any, cap: int) -> str:
 
 
 def run_test(root: Path, argv: list[str], timeout: float, max_chars: int) -> tuple[int | None, str]:
-    """Lance `argv` sans shell ; retourne (code de sortie ou None si délai dépassé, sorties tronquées)."""
-    # ponytail: sorties vers des fichiers temporaires non bornés en taille ; le délai limite les dégâts.
+    """Run `argv` without a shell; return (exit code or None on timeout, truncated output)."""
+    # ponytail: output goes to unbounded temp files; timeout limits the damage.
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         try:
             proc = subprocess.Popen(
@@ -325,8 +325,8 @@ def run_test(root: Path, argv: list[str], timeout: float, max_chars: int) -> tup
                 stdin=subprocess.DEVNULL,
                 stdout=out,
                 stderr=err,
-                start_new_session=True,  # pour tuer aussi les petits-enfants
-                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},  # pas de .pyc périmé après un patch
+                start_new_session=True,  # so grandchildren are killed too
+                env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"},  # no stale .pyc after a patch
             )
         except (OSError, ValueError) as exc:
             raise ToolError(f"Lancement impossible : {exc}") from exc
@@ -335,7 +335,7 @@ def run_test(root: Path, argv: list[str], timeout: float, max_chars: int) -> tup
             code = proc.wait(timeout)
         except subprocess.TimeoutExpired:
             pass
-        finally:  # couvre aussi Ctrl+C : le groupe ne reçoit pas le SIGINT du terminal
+        finally:  # also covers Ctrl+C: the group does not receive the terminal SIGINT
             with suppress(ProcessLookupError, PermissionError):
                 os.killpg(proc.pid, signal.SIGKILL)
             proc.wait()
@@ -345,7 +345,7 @@ def run_test(root: Path, argv: list[str], timeout: float, max_chars: int) -> tup
 
 
 def looks_secret(text: str) -> bool:
-    """Vrai si `text` ressemble à un identifiant, une clé privée ou un jeton secret."""
+    """True if `text` looks like a credential, private key, or secret token."""
     return any(pattern.search(text) for pattern in _SECRET_PATTERNS)
 
 
@@ -375,13 +375,13 @@ def _parse_task_id(value: Any) -> int:
 
 
 class State:
-    """État local borné (tâches et notes), optionnellement persisté dans `<root>/.ai-local/`."""
+    """Bounded local state (tasks and notes), optionally persisted in `<root>/.ai-local/`."""
 
     def __init__(self, root: Path) -> None:
         self.root = root.resolve()
         self._tasks: list[dict[str, Any]] = []
         self._notes: list[str] = []
-        self.unsaved: list[str] = []  # notes de session jamais montrées à une confirmation d'écriture
+        self.unsaved: list[str] = []  # session notes never shown in a write confirmation
         self._tasks_loaded = False
         self._notes_loaded = False
         self._next_id = 1
@@ -468,7 +468,7 @@ class State:
         return "\n".join(f"#{t['id']} [{t['status']}] {t['title']}" for t in self._tasks) or "(aucune tâche)"
 
     def tasks(self, args: Any, persist: bool) -> str:
-        """Liste, ajoute ou met à jour des tâches locales (au plus 30)."""
+        """List, add, or update local tasks (up to 30)."""
         if not isinstance(args, dict):
             raise ToolError("Arguments invalides : un objet JSON est attendu.")
         action = args.get("action")
@@ -504,7 +504,7 @@ class State:
         return self._format_tasks()
 
     def append(self, args: Any, persist: bool) -> str:
-        """Ajoute une note datée à la mémoire locale (au plus 50, la plus ancienne est supprimée)."""
+        """Append a dated note to local memory (up to 50, dropping the oldest)."""
         if not isinstance(args, dict) or set(args) != {"text"}:
             raise ToolError("Arguments invalides : seul « text » (chaîne) est attendu.")
         text = _collapse_line(args["text"], MAX_NOTE_CHARS, "text")
@@ -522,7 +522,7 @@ class State:
         return line
 
     def read_notes(self, persist: bool) -> str:
-        """Retourne les notes locales connues (charge le fichier existant sans rien créer)."""
+        """Return known local notes (load existing file without creating anything)."""
         del persist
         if not self._notes_loaded:
             self._load_notes()
@@ -530,7 +530,7 @@ class State:
 
 
 def git_inspect(root: Path, args: Any) -> str:
-    """Exécute une opération git de lecture fixe (status, diff ou log) sous `root`."""
+    """Run a fixed read-only git operation (status, diff, or log) under `root`."""
     if not isinstance(args, dict) or set(args) != {"op"} or not isinstance(args["op"], str):
         raise ToolError("Arguments invalides : seul « op » (status, diff ou log) est attendu.")
     argv = GIT_OPS.get(args["op"])
@@ -543,37 +543,37 @@ def git_inspect(root: Path, args: Any) -> str:
 
 
 def load_mcp_config(path: Path, root: Path) -> dict[str, dict]:
-    """Charge et valide strictement la configuration MCP hors de `root`."""
+    """Load and strictly validate the MCP config outside `root`."""
     resolved = path.resolve()
     if resolved.is_relative_to(root.resolve()):
-        raise ToolError("Configuration MCP sous la racine refusée.")
+        raise ToolError("MCP configuration under root refused.")
     try:
         data = json.loads(resolved.read_bytes().decode("utf-8"))
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise ToolError(f"Configuration MCP invalide : {exc}") from exc
+        raise ToolError(f"Invalid MCP configuration: {exc}") from exc
     if not isinstance(data, dict) or set(data) != {"servers"} or not isinstance(data["servers"], dict):
-        raise ToolError("Configuration MCP invalide : objet {\"servers\": {...}} attendu.")
+        raise ToolError("Invalid MCP configuration: expected {\"servers\": {...}} object.")
     servers: dict[str, dict] = {}
     for name, cfg in data["servers"].items():
         if not isinstance(name, str) or not name.strip() or "*" in name:
-            raise ToolError("Configuration MCP invalide : nom de serveur invalide.")
+            raise ToolError("Invalid MCP configuration: invalid server name.")
         if not isinstance(cfg, dict) or set(cfg) != {"command", "tools"}:
-            raise ToolError(f"Configuration MCP invalide pour le serveur {name!r}.")
+            raise ToolError(f"Invalid MCP configuration for server {name!r}.")
         command, tools = cfg["command"], cfg["tools"]
         if not isinstance(command, list) or not command or not all(isinstance(c, str) and c for c in command):
-            raise ToolError(f"Configuration MCP invalide pour {name!r} : « command » non vide attendu.")
+            raise ToolError(f"Invalid MCP configuration for {name!r}: expected non-empty \"command\".")
         if (
             not isinstance(tools, list)
             or not tools
             or not all(isinstance(t, str) and t and "*" not in t for t in tools)
         ):
-            raise ToolError(f"Configuration MCP invalide pour {name!r} : « tools » explicites attendus.")
+            raise ToolError(f"Invalid MCP configuration for {name!r}: expected explicit \"tools\".")
         servers[name] = {"command": list(command), "tools": list(tools)}
     return servers
 
 
 def plan_mcp(servers: dict, args: Any) -> tuple[str, str, dict]:
-    """Vérifie qu'un appel MCP cible un serveur et un outil exactement autorisés."""
+    """Check that an MCP call targets an exactly allowlisted server and tool."""
     if not servers:
         raise ToolDenied("McpCall désactivé : aucune configuration MCP fournie.")
     if not isinstance(args, dict):
@@ -624,7 +624,7 @@ def _format_mcp_result(result: Any) -> str:
 
 
 def mcp_call(command: list[str], tool: str, arguments: dict, cwd: Path, timeout: float) -> str:
-    """Lance un serveur MCP stdio pour un seul appel (protocole 2026-07-28 puis repli 2025-11-25)."""
+    """Launch an stdio MCP server for one call (protocol 2026-07-28, fallback 2025-11-25)."""
     if timeout <= 0:
         raise ToolError("Délai MCP invalide.")
     env = {key: os.environ[key] for key in MCP_ENV_KEYS if key in os.environ}

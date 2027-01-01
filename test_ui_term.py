@@ -1,4 +1,4 @@
-"""Tests hors ligne du module ui_term."""
+"""Offline tests for the ui_term module."""
 
 from __future__ import annotations
 
@@ -22,7 +22,7 @@ _HAS_PTK = importlib.util.find_spec("prompt_toolkit") is not None
 
 
 class FakeTTY(io.StringIO):
-    """Flux mémoire se présentant comme un TTY."""
+    """In-memory stream presenting itself as a TTY."""
 
     def isatty(self) -> bool:
         return True
@@ -34,7 +34,7 @@ class TestSuggestionsAndBanner(unittest.TestCase):
             list(ui_term.COMMANDS),
             ["/help", "/run", "/agent", "/mode", "/status", "/diff", "/undo", "/clear", "/exit"],
         )
-        self.assertEqual(ui_term.COMMANDS["/mode"], ("<read-only|workspace-write>", "change le mode d'approbation"))
+        self.assertEqual(ui_term.COMMANDS["/mode"], ("<read-only|workspace-write>", "change approval mode"))
 
     def test_suggest_filtering(self) -> None:
         self.assertEqual(ui_term.suggest("/"), list(ui_term.COMMANDS))
@@ -51,7 +51,7 @@ class TestSuggestionsAndBanner(unittest.TestCase):
         self.assertNotIn("\033[", text)
         lines = text.splitlines()
         self.assertEqual(len(lines), 2)
-        self.assertEqual(lines[0].index("cette aide"), lines[1].index("change le mode"))
+        self.assertEqual(lines[0].index("this help"), lines[1].index("change approval mode"))
         self.assertEqual(ui_term.banner(["/mode read-only", "/mode workspace-write"]),
                          "/mode read-only\n/mode workspace-write")
         self.assertEqual(ui_term.banner([]), "")
@@ -158,7 +158,7 @@ class TestSplash(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.1)
         self.assertEqual(results, ["ok"])
         output = stream.getvalue()
-        self.assertIn("ai-local : vérification d'Ollama…", output)
+        self.assertIn("ai-local: checking Ollama…", output)
         self.assertTrue(output.endswith("\r\033[K"))
         self.assertNotIn("\033[?25l", output)
 
@@ -377,7 +377,7 @@ class TestReadLinePromptToolkit(unittest.TestCase):
                 class Sink(io.StringIO):
                     def write(self, s: str) -> int:
                         count = super().write(s)
-                        if "cette aide" in self.getvalue():
+                        if "this help" in self.getvalue():
                             menu_drawn.set()
                         return count
 
@@ -603,7 +603,7 @@ class TestLogo(unittest.TestCase):
             "╭─┴─┴─┴─╮\n"
             "┤ ▄▀█ █ ├   ▄▀█ █ ▄▄ █   █▀█ █▀▀ ▄▀█ █\n"
             "┤ █▀█ █ ├   █▀█ █    █▄▄ █▄█ █▄▄ █▀█ █▄▄\n"
-            "╰─┬─┬─┬─╯   agent local\n"
+            "╰─┬─┬─┬─╯   local agent\n"
             "  ╵ ╵ ╵",
         )
         clean = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM", "COLORTERM")}
@@ -625,13 +625,13 @@ class TestLogo(unittest.TestCase):
                 for line in rendered.split("\n"):
                     self.assertTrue(line.endswith(ui_term.RESET))
                 per_col = self._per_col_codes(rendered)
-                # Identique d'une ligne à l'autre pour une même colonne.
+                # Same color across rows for each column.
                 longest = max(per_col, key=len)
                 for row in per_col:
                     self.assertEqual(row, longest[: len(row)])
                 self.assertEqual(longest[0], "\033[38;2;124;58;237m")
                 self.assertEqual(longest[39], "\033[38;2;192;132;252m")
-                # Milieu proche de #A855F7 (168, 85, 247).
+                # Midpoint close to #A855F7 (168, 85, 247).
                 mid = [int(x) for x in longest[19][7:-1].split(";")]
                 for actual, expected in zip(mid, (168, 85, 247)):
                     self.assertLessEqual(abs(actual - expected), 2)

@@ -1,4 +1,4 @@
-"""Ergonomie terminal : commandes slash, couleurs ANSI, complétion Tab et splash."""
+"""Terminal ergonomics: slash commands, ANSI colors, Tab completion, and splash."""
 
 from __future__ import annotations
 
@@ -15,15 +15,15 @@ from typing import Any, Callable
 PROMPT = "cli> "
 RESET = "\033[0m"
 COMMANDS: dict[str, tuple[str, str]] = {
-    "/help": ("", "cette aide"),
-    "/run": ("<demande>", "force la boucle agentique"),
-    "/agent": ("<demande>", "synonyme de /run"),
-    "/mode": ("<read-only|workspace-write>", "change le mode d'approbation"),
-    "/status": ("", "mode, modèle, digest, num_ctx, journal"),
-    "/diff": ("", "git status et diff --stat"),
-    "/undo": ("", "annule le dernier patch de la session"),
-    "/clear": ("", "oublie la conversation"),
-    "/exit": ("", "quitte (Ctrl+D aussi)"),
+    "/help": ("", "this help"),
+    "/run": ("<request>", "force the agent loop"),
+    "/agent": ("<request>", "alias for /run"),
+    "/mode": ("<read-only|workspace-write>", "change approval mode"),
+    "/status": ("", "mode, model, digest, num_ctx, log"),
+    "/diff": ("", "git status and diff --stat"),
+    "/undo": ("", "undo the last patch in this session"),
+    "/clear": ("", "clear the conversation"),
+    "/exit": ("", "quit (Ctrl+D works too)"),
 }
 _MODE_LINES = ("/mode read-only", "/mode workspace-write")
 STYLES: dict[str, str] = {
@@ -36,14 +36,14 @@ STYLES: dict[str, str] = {
     "dim": "\033[2m",
 }
 _SPINNER = ("|", "/", "-", "\\")
-_SPLASH_LABEL = "ai-local : vérification d'Ollama…"
+_SPLASH_LABEL = "ai-local: checking Ollama…"
 _FRAME_S = 0.08
 LOGO = "\n".join((
     "  ╷ ╷ ╷",
     "╭─┴─┴─┴─╮",
     "┤ ▄▀█ █ ├   ▄▀█ █ ▄▄ █   █▀█ █▀▀ ▄▀█ █",
     "┤ █▀█ █ ├   █▀█ █    █▄▄ █▄█ █▄▄ █▀█ █▄▄",
-    "╰─┬─┬─┬─╯   agent local",
+    "╰─┬─┬─┬─╯   local agent",
     "  ╵ ╵ ╵",
 ))
 _LOGO_RGB = ((0x7C, 0x3A, 0xED), (0xA8, 0x55, 0xF7), (0xC0, 0x84, 0xFC))
@@ -65,7 +65,7 @@ _history: Any = None
 
 
 def _common_prefix(items: list[str]) -> str:
-    """Plus long préfixe commun (évite os.path.commonprefix, déprécié en Python 3.15)."""
+    """Longest common prefix (avoids os.path.commonprefix, deprecated in Python 3.15)."""
     prefix = items[0]
     for item in items[1:]:
         while not item.startswith(prefix):
@@ -74,7 +74,7 @@ def _common_prefix(items: list[str]) -> str:
 
 
 def suggest(text: str) -> list[str]:
-    """Propose les commandes slash (ou sous-commandes /mode) qui commencent par ``text``."""
+    """Suggest slash commands (or /mode subcommands) starting with ``text``."""
     if not text.startswith("/"):
         return []
     if text.startswith("/mode "):
@@ -83,7 +83,7 @@ def suggest(text: str) -> list[str]:
 
 
 def banner(names: list[str]) -> str:
-    """Formate les propositions sur des lignes alignées, sans couleur ni saut final."""
+    """Format suggestions on aligned lines, without color or trailing newline."""
     rows: list[tuple[str, str]] = []
     for name in names:
         if name in COMMANDS:
@@ -96,7 +96,7 @@ def banner(names: list[str]) -> str:
 
 
 def menu_rows(names: list[str], selected: int) -> list[tuple[bool, str]]:
-    """Construit au plus ``MENU_ROWS`` couples (active, texte sans couleur) autour de ``selected``."""
+    """Build at most ``MENU_ROWS`` (active, plain text) pairs around ``selected``."""
     if not names:
         return []
     selected %= len(names)
@@ -112,14 +112,14 @@ def menu_rows(names: list[str], selected: int) -> list[tuple[bool, str]]:
 
 
 def use_color(stream: Any) -> bool:
-    """Indique si les séquences ANSI peuvent être écrites sur ``stream``."""
+    """Return whether ANSI sequences may be written to ``stream``."""
     if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb":
         return False
     return bool(stream.isatty())
 
 
 def paint(text: str, style: str, stream: Any) -> str:
-    """Entoure chaque ligne non vide d'un code ANSI SGR et d'un reset si le terminal l'accepte."""
+    """Wrap each non-empty line in an ANSI SGR code and reset if the terminal supports it."""
     code = STYLES[style]
     if not use_color(stream):
         return text
@@ -127,7 +127,7 @@ def paint(text: str, style: str, stream: Any) -> str:
 
 
 def _logo_codes(width: int, *, truecolor: bool) -> list[str]:
-    """Calcule un code ANSI de premier plan par colonne pour le dégradé du logo."""
+    """Compute one foreground ANSI code per column for the logo gradient."""
     if truecolor:
         left, mid, right = _LOGO_RGB
         span = max(width - 1, 1)
@@ -148,7 +148,7 @@ def _logo_codes(width: int, *, truecolor: bool) -> list[str]:
 
 
 def logo() -> str:
-    """Retourne le logo de démarrage teinté d'un dégradé violet, sans saut final."""
+    """Return the startup logo tinted with a purple gradient, without trailing newline."""
     lines = LOGO.split("\n")
     width = max(len(line) for line in lines)
     truecolor = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
@@ -173,7 +173,7 @@ def _is_word_char(ch: str) -> bool:
 
 
 def _code_span(text: str, start: int) -> tuple[str | None, int]:
-    """Lit le code inline ouvert en ``start`` : (contenu, fin), ou (None, fin des backticks) si non fermé."""
+    """Read the inline code opened at ``start``: (content, end), or (None, end of backticks) if unclosed."""
     body = start
     while body < len(text) and text[body] == "`":
         body += 1
@@ -183,7 +183,7 @@ def _code_span(text: str, start: int) -> tuple[str | None, int]:
 
 
 def _find_closing(text: str, start: int, marker: str) -> int:
-    """Trouve le marqueur fermant valide sur la ligne en sautant le code inline."""
+    """Find the valid closing marker on the line while skipping inline code."""
     n = len(text)
     mlen = len(marker)
     j = start
@@ -205,7 +205,7 @@ def _find_closing(text: str, start: int, marker: str) -> int:
 
 
 def _render_inline(text: str, *, in_bold: bool = False) -> str:
-    """Formate une ligne sans retour chariot avec des codes SGR sans reset global."""
+    """Format a single line with SGR codes and no full reset."""
     n = len(text)
     out: list[str] = []
     failed: set[str] = set()
@@ -231,7 +231,7 @@ def _render_inline(text: str, *, in_bold: bool = False) -> str:
                     i = close + 2
                     continue
                 failed.add("**")
-            # Avance sur toute la suite d'étoiles pour éviter un faux italique interne.
+            # Advance past the whole star run to avoid a bogus inner italic.
             end = i + 2
             while end < n and text[end] == "*":
                 end += 1
@@ -265,7 +265,7 @@ def _render_inline(text: str, *, in_bold: bool = False) -> str:
 
 
 def render_markdown(text: str, *, color: bool) -> str:
-    """Rend un sous-ensemble sobre de Markdown en séquences ANSI si ``color`` est vrai."""
+    """Render a minimal Markdown subset as ANSI sequences when ``color`` is true."""
     if not color or not text:
         return text
     out: list[str] = []
@@ -298,10 +298,10 @@ def render_markdown(text: str, *, color: bool) -> str:
 
 
 def complete(text: str, state: int) -> str | None:
-    """Compléteur readline : préremplit le préfixe unique ou affiche un bandeau d'aide.
+    """Readline completer: fill unique prefix or print a help banner.
 
-    Remplace volontairement ``set_completion_display_matches_hook``, que libedit sur macOS
-    n'appelle jamais.
+    Intentionally replaces ``set_completion_display_matches_hook``, which libedit on macOS
+    never calls.
     """
     if state > 0:
         return None
@@ -325,7 +325,7 @@ def complete(text: str, state: int) -> str | None:
 
 
 def read_line(prompt: str) -> str:
-    """Lit une ligne avec menu slash prompt_toolkit si possible, sinon via ``input``."""
+    """Read a line with a prompt_toolkit slash menu when possible, else via ``input``."""
     if not (sys.stdin.isatty() and use_color(sys.stdout)):
         return input(prompt)
     try:
@@ -397,7 +397,7 @@ def read_line(prompt: str) -> str:
     def _down(_event: Any) -> None:
         _move(1)
 
-    # Une commande rappelée de l'historique n'ouvre pas le menu, qui capturerait les ↑/↓ suivants.
+    # A command recalled from history must not open the menu, or it would capture later ↑/↓.
     @kb.add("up", filter=~menu_open)
     def _history_up(_event: Any) -> None:
         buf.auto_up()
@@ -438,7 +438,7 @@ def read_line(prompt: str) -> str:
         for idx, (active, text) in enumerate(menu_rows(suggest(buf.text), state["selected"])):
             if idx:
                 fragments.append(("", "\n"))
-            if active:  # garde la ligne active visible si le terminal a moins de lignes que le menu
+            if active:  # keep active row visible when the terminal has fewer lines than the menu
                 fragments.append(("[SetCursorPosition]", ""))
             fragments.append(("reverse" if active else "dim", text[:cols]))
         return fragments
@@ -462,7 +462,7 @@ def read_line(prompt: str) -> str:
 
 
 def setup_readline() -> None:
-    """Configure la complétion Tab sur readline si stdin et stdout sont des TTY."""
+    """Configure readline Tab completion if stdin and stdout are TTYs."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
     try:
@@ -484,7 +484,7 @@ def splash(
     min_s: float = 0.4,
     max_s: float = 0.8,
 ) -> bool:
-    """Exécute ``check`` dans un thread démon qui appelle ``on_done``, avec spinner sur ``stream``."""
+    """Run ``check`` in a daemon thread that calls ``on_done``, with a spinner on ``stream``."""
     done = threading.Event()
 
     def worker() -> None:
@@ -526,7 +526,7 @@ def splash(
 
 
 def _mute_echo() -> list[Any] | None:
-    """Coupe l'écho du clavier (Ctrl+C reste actif) et retourne les réglages à restaurer."""
+    """Disable keyboard echo (Ctrl+C stays active) and return settings to restore."""
     with suppress(OSError, ValueError, termios.error):
         saved = termios.tcgetattr(sys.stdin)
         muted = [*saved]
@@ -537,9 +537,9 @@ def _mute_echo() -> list[Any] | None:
 
 
 class Thinking:
-    """Affiche une ligne d'animation sur ``stream`` pendant un appel bloquant."""
+    """Show an animated line on ``stream`` during a blocking call."""
 
-    def __init__(self, stream: Any, label: str = "réflexion…", enabled: bool = True) -> None:
+    def __init__(self, stream: Any, label: str = "thinking…", enabled: bool = True) -> None:
         self._stream = stream
         self._label = label
         self._enabled = enabled
@@ -569,7 +569,7 @@ class Thinking:
     def __enter__(self) -> Thinking:
         if self._enabled and use_color(self._stream):
             self._stop.clear()
-            self._saved_tty = _mute_echo()  # une frappe se mêlerait à l'animation
+            self._saved_tty = _mute_echo()  # keystrokes would garble the animation
             self._thread = threading.Thread(target=self._run, args=(time.monotonic(),), daemon=True)
             self._thread.start()
         return self

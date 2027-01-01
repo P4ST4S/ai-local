@@ -1,7 +1,7 @@
-"""Outils de lecture seule, horloge, environnement et compression de sortie (stdlib uniquement).
+"""Read-only tools, clock, environment, and output compression (stdlib only).
 
-Tout chemin est résolu sous la racine ; les symlinks et les fichiers `.env` sont refusés en lecture
-et ignorés dans les parcours.
+All paths are resolved under the root; symlinks and `.env` files are refused on read
+and skipped during traversal.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ SKIP_DIRS = {
     ".agy-sdd",
     "bench",
     ".ai-local",
-}  # sauf si visés explicitement
+}  # unless explicitly targeted
 HINT = "N'invente pas de chemin : appelle Grep sans path pour chercher dans toute la racine."
 WEEKDAYS_FR = ("lundi", "mardi", "mercredi", "jeudi", "vendredi", "samedi", "dimanche")
 OUTLINE_EXTS = {".py", ".ts", ".tsx", ".js", ".jsx"}
@@ -53,24 +53,24 @@ ERROR_LINE = re.compile(r"error|fail|traceback|exception|erreur|échec", re.IGNO
 
 
 class ToolError(Exception):
-    """Échec d'un appel d'outil ; le message est renvoyé au modèle."""
+    """Tool call failure; the message is sent back to the model."""
 
 
 class ToolDenied(ToolError):
-    """Outil absent de l'allowlist du brief."""
+    """Tool missing from the brief allowlist."""
 
 
 class ToolNotFound(ToolError):
-    """Fichier introuvable lors d'une lecture explicite."""
+    """File not found during an explicit read."""
 
 
 def is_dotenv(parts: Iterable[str]) -> bool:
-    """Vrai si un segment (insensible à la casse) est « .env » ou commence par « .env. »."""
+    """True if a segment (case-insensitive) is ".env" or starts with ".env."."""
     return any((cf := part.casefold()) == ".env" or cf.startswith(".env.") for part in parts)
 
 
 def resolve_inside(root: Path, path: str) -> Path:
-    """Résout `path` (relatif ou absolu) et refuse tout ce qui sort de `root`."""
+    """Resolve `path` (relative or absolute) and refuse anything outside `root`."""
     target = (root / path).resolve()
     if not target.is_relative_to(root):
         raise ToolError(f"Chemin hors de la racine refusé : {path!r}")
@@ -78,7 +78,7 @@ def resolve_inside(root: Path, path: str) -> Path:
 
 
 def resolve_safe(root: Path, path: str, allow_dotenv: bool = False) -> Path:
-    """Résout `path` sous `root` en refusant les fichiers .env (sauf exception) et les symlinks."""
+    """Resolve `path` under `root`, refusing .env files (unless allowed) and symlinks."""
     target = resolve_inside(root, path)
     if not allow_dotenv and (is_dotenv(Path(path).parts) or is_dotenv(target.relative_to(root).parts)):
         raise ToolError(f"Chemin .env refusé : {path!r}")
@@ -88,7 +88,7 @@ def resolve_safe(root: Path, path: str, allow_dotenv: bool = False) -> Path:
 
 
 def _has_symlink(root: Path, path: Path) -> bool:
-    """Vrai si `path` ou l'un de ses dossiers parents sous `root` est un lien symbolique."""
+    """True if `path` or any parent directory under `root` is a symlink."""
     current = root
     for part in path.relative_to(root).parts:
         current = current / part
@@ -99,9 +99,9 @@ def _has_symlink(root: Path, path: Path) -> bool:
 
 @contextmanager
 def _deadline() -> Iterator[None]:
-    """Interrompt une regex ou un parcours trop coûteux.
+    """Interrupt a regex or traversal that takes too long.
 
-    ponytail: SIGALRM, donc Unix et thread principal seulement ; passer par `rg` sinon.
+    ponytail: SIGALRM, so Unix and main thread only; use `rg` otherwise.
     """
 
     def expired(signum: int, frame: Any) -> None:
@@ -130,7 +130,7 @@ def _text(path: Path) -> str:
 
 
 def _cap(rows: list[str], max_chars: int) -> tuple[str, int]:
-    """Concatène des lignes jusqu'à `max_chars` ; retourne (texte, nombre de lignes gardées)."""
+    """Join lines up to `max_chars`; return (text, number of lines kept)."""
     kept: list[str] = []
     size = 0
     for row in rows:
@@ -154,7 +154,7 @@ def read(root: Path, max_chars: int, /, path: str, offset: int = 1, limit: int =
 
 
 def _files(root: Path, base: Path) -> Iterator[Path]:
-    """Fichiers sous `base`, en ignorant silencieusement les liens symboliques et les fichiers .env."""
+    """Files under `base`, silently skipping symlinks and .env files."""
     if base.is_file():
         yield base
         return
@@ -174,7 +174,7 @@ def grep(root: Path, max_chars: int, /, pattern: str, path: str = ".") -> str:
     base = resolve_safe(root, path)
     try:
         regex = re.compile(pattern)
-    except re.error:  # motif non valide : recherche de texte simple
+    except re.error:  # invalid pattern: plain text search
         regex = re.compile(re.escape(pattern))
     rows: list[str] = []
     with _deadline():
@@ -184,7 +184,7 @@ def grep(root: Path, max_chars: int, /, pattern: str, path: str = ".") -> str:
             except (ToolError, OSError):
                 if file == base:
                     raise
-                continue  # binaire, trop gros ou illisible
+                continue  # binary, too large, or unreadable
             for number, line in enumerate(lines, 1):
                 if regex.search(line):
                     rows.append(f"{file.relative_to(root)}:{number}: {line.strip()[:MAX_LINE_CHARS]}")
@@ -219,13 +219,13 @@ def glob(root: Path, max_chars: int, /, pattern: str, path: str = ".") -> str:
 
 
 def clock() -> str:
-    """Date et heure locales au format ISO (secondes + décalage UTC), suivies du jour en français."""
+    """Local date and time in ISO format (seconds + UTC offset), followed by the French weekday."""
     now = datetime.now().astimezone()
     return f"{now.isoformat(timespec='seconds')} ({WEEKDAYS_FR[now.weekday()]})"
 
 
 def env_info(root: Path, **extra: str) -> str:
-    """Informations d'environnement sûres (OS, architecture, Python, racine, puis compléments)."""
+    """Safe environment info (OS, architecture, Python, root, then extra items)."""
     rows = [
         f"os : {platform.system()} {platform.release()}",
         f"architecture : {platform.machine()}",
@@ -237,10 +237,10 @@ def env_info(root: Path, **extra: str) -> str:
 
 
 def _outline_py(source: str) -> list[str]:
-    """Extrait les imports, classes, méthodes et fonctions (hors fonctions imbriquées) via `ast`."""
+    """Extract imports, classes, methods, and functions (excluding nested functions) via `ast`."""
     try:
         with warnings.catch_warnings():
-            warnings.simplefilter("ignore")  # les SyntaxWarning du code lu pollueraient le terminal
+            warnings.simplefilter("ignore")  # SyntaxWarnings from read code would clutter the terminal
             tree = ast.parse(source)
     except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
         return [f"(syntaxe invalide, ligne {getattr(exc, 'lineno', None) or '?'})"]
@@ -266,7 +266,7 @@ def _outline_py(source: str) -> list[str]:
 
 
 def _outline_js(source: str) -> list[str]:
-    """Extrait les déclarations principales d'un fichier TS/TSX/JS/JSX par regex légère."""
+    """Extract top-level declarations of a TS/TSX/JS/JSX file with a light regex."""
     return [
         f"{number}: {line.strip()[:MAX_LINE_CHARS]}"
         for number, line in enumerate(source.splitlines(), 1)
@@ -281,7 +281,7 @@ def _outline_file(path: Path, source: str) -> list[str]:
 
 
 def outline(root: Path, max_chars: int, /, path: str = ".") -> str:
-    """Résume la structure d'un fichier ou d'un dossier (.py, .ts, .tsx, .js, .jsx)."""
+    """Summarize the structure of a file or directory (.py, .ts, .tsx, .js, .jsx)."""
     base = resolve_safe(root, path)
     if base.is_file():
         if base.suffix.lower() not in OUTLINE_EXTS:
@@ -299,7 +299,7 @@ def outline(root: Path, max_chars: int, /, path: str = ".") -> str:
             try:
                 source = _text(file)
             except (ToolError, OSError):
-                continue  # binaire, trop gros ou illisible
+                continue  # binary, too large, or unreadable
             items = _outline_file(file, source)
             rows.append(f"{file.relative_to(root)}:")
             rows.extend(f"  {item}" for item in items) if items else rows.append("  (aucun symbole)")
@@ -317,7 +317,7 @@ def _fit_summary(
     tail_start: int,
     limit: int = SUMMARY_MAX_CHARS,
 ) -> str:
-    """Assemble le résumé sous `limit` caractères en gardant l'en-tête et la fin en priorité."""
+    """Build the summary under `limit` chars, prioritizing header and tail."""
 
     def render(h: list[str], m: list[tuple[int, str]], t: list[str]) -> str:
         out = [header]
@@ -371,7 +371,7 @@ def _fit_summary(
 
 
 def compress_output(text: str, log_path: Path, max_lines: int = 120, max_chars: int = 16000) -> str:
-    """Compresse une sortie volumineuse et archive l'intégralité dans `log_path` (mode 0600)."""
+    """Compress large output and archive the full text in `log_path` (mode 0600)."""
     lines = text.splitlines()
     if len(lines) <= max_lines and len(text) <= max_chars:
         return text
@@ -450,7 +450,7 @@ SPECS = {
 
 
 def run_tool(root: Path, allowed: list[str], name: str, args: Any, max_chars: int) -> str:
-    """Exécute un outil autorisé ; lève ToolDenied ou ToolError."""
+    """Run an allowed tool; raise ToolDenied or ToolError."""
     if name not in allowed or name not in TOOLS:
         raise ToolDenied(f"Outil refusé : {name!r} (autorisés : {allowed}).")
     if not isinstance(args, dict):

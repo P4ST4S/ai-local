@@ -193,7 +193,7 @@ class TestUndo(Base):
         session = self.session(calls(PATCH), {"content": "fin"})
         self.turn(session, ["y"])
         (self.root / "a.py").write_text("travail de l'utilisateur\n", encoding="utf-8")
-        self.assertIn("refusée", self.command(session, "/undo"))
+        self.assertIn("refused", self.command(session, "/undo"))
         self.assertEqual(self.text(), "travail de l'utilisateur\n")
 
 
@@ -784,14 +784,14 @@ class TestThinking(Base):
                     self.assertEqual(session.turn("hello"), ("final", "ok"))
                 thread_cls.assert_not_called()
                 out = stderr.getvalue()
-                self.assertNotIn("réflexion…", out)
+                self.assertNotIn("thinking…", out)
                 if not allow_esc:
                     self.assertNotIn("\033", out)
 
     def test_step_label_for_agent_and_absent_for_chat(self) -> None:
         cases = (
             ("agent", "fais", ("--max-steps", "4"), "réflexion… étape 1/4", True),
-            ("chat", "hello", (), "réflexion…", False),
+            ("chat", "hello", (), "thinking…", False),
         )
         for label, prompt, flags, expected, has_step in cases:
             with self.subTest(label=label):
@@ -1352,7 +1352,7 @@ class TestMcpClient(Base):
         link_to_root = self.tmp / "mcp_link.json"
         link_to_root.symlink_to(in_root)
         for path in (in_root, link_to_root):
-            with self.subTest(path=path), self.assertRaisesRegex(tools_ro.ToolError, "racine"):
+            with self.subTest(path=path), self.assertRaisesRegex(tools_ro.ToolError, "root"):
                 tools_rw.load_mcp_config(path, self.root)
 
         bad_configs = (
@@ -2159,7 +2159,7 @@ class TestLogoStartup(Base):
                         "--root", str(self.root), "--log-dir", str(self.tmp / f"logs-skip-{label}"), *flags,
                     ])
                 self.assertEqual(code, 0)
-                self.assertNotIn("agent local", stdout.getvalue())
+                self.assertNotIn("local agent", stdout.getvalue())
 
 
 if __name__ == "__main__":
