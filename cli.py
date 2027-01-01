@@ -1,7 +1,8 @@
 """CLI interactif agentique sur Ollama local (stdlib uniquement).
 
 Usage : python3 cli.py [--root DIR] [--approval-mode read-only|workspace-write|full-access]
-                       [--allow-danger] [--yes] [--allow-dotenv] [--allow-test CMD] [--prompt "..."]
+                       [--allow-danger] [--yes] [--allow-dotenv] [--allow-test CMD]
+                       [--no-color] [--no-splash] [--prompt "..."]
 
 Avec --prompt, codes de sortie d'agent.py (0, 1, 2, 4), plus 130 sur Ctrl+C.
 """
@@ -11,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import shlex
 import sys
 import termios
@@ -24,6 +26,7 @@ import agent
 import compile as compiler
 import tools_ro
 import tools_rw
+import ui_term
 
 MODES = ("read-only", "workspace-write", "full-access")
 DEFAULT_MAX_STEPS = 8  # chercher, lire, modifier, tester, répondre ne tient pas dans les 5 d'agent.py
@@ -39,14 +42,10 @@ READ_ONLY_RIGHTS = "Lecture seule : aucune écriture, exécution ni requête ré
 WRITE_RIGHTS = """Tu peux modifier des fichiers (ApplyPatch) et lancer des tests (RunTest, commandes autorisées : {tests}).
 L'utilisateur peut refuser un appel : n'insiste pas, explique ce que tu aurais fait."""
 
-HELP = """/help                              cette aide
-/mode <read-only|workspace-write>  change le mode d'approbation
-/status                            mode, modèle, digest, num_ctx, journal
-/diff                              git status et diff --stat
-/undo                              annule le dernier patch de la session
-/clear                             oublie la conversation
-/exit                              quitte (Ctrl+D aussi)
-Ctrl+C annule le tour en cours."""
+HELP = (
+    f"{ui_term.banner(list(ui_term.COMMANDS))}\n"
+    "Ctrl+C annule le tour en cours. Tab complète les commandes."
+)
 
 
 def safe(text: str) -> str:
@@ -54,8 +53,11 @@ def safe(text: str) -> str:
     return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in text)
 
 
-def note(text: str) -> None:
-    print(safe(text), file=sys.stderr, flush=True)
+def note(text: str, style: str | None = None) -> None:
+    text = safe(text)
+    if style:
+        text = ui_term.paint(text, style, sys.stderr)
+    print(text, file=sys.stderr, flush=True)
 
 
 def ask_user(question: str) -> bool:
@@ -82,6 +84,7 @@ class Session:
         self.args = args
         self.log_path = log_path.resolve()
         self.digest_status = digest_status
+        self.pending_warning: str | None = None
         self.send = send
         self.allowlist = tools_rw.DEFAULT_ALLOWLIST + [shlex.split(c) for c in args.allow_test]
         self.num_ctx = max(args.num_ctx, agent.MIN_NUM_CTX)
@@ -159,7 +162,7 @@ class Session:
         trace = {"stop": reason, "needs_verification": needs_verification, "num_ctx": self.num_ctx}
         if reason == "model_error":
             trace["error"] = answer
-        note(f"[cli] {json.dumps(trace, ensure_ascii=False)}")
+        note(f"[cli] {json.dumps(trace, ensure_ascii=False)}", "warning" if needs_verification else "dim")
         return reason, answer
 
     def _loop(self, prompt: str) -> tuple[str, str]:
@@ -205,12 +208,13 @@ class Session:
                 function = call.get("function") or {}
                 name = str(function.get("name"))[:100]
                 args = function.get("arguments") or {}
-                note(f"[{step}] {name} {json.dumps(args, ensure_ascii=False)[:160]}")
+                note(f"[{step}] {name} {json.dumps(args, ensure_ascii=False)[:160]}", "dim")
                 started = time.monotonic()
                 result = self.call(name, args)
                 status, output = result["status"], result["output"]
                 if status != "ok":
-                    note(f"    {status} : {output.splitlines()[0][:200] if output else ''}")
+                    style = "warning" if status == "denied" else "error"
+                    note(f"    {status} : {output.splitlines()[0][:200] if output else ''}", style)
                 failed = output if status in ("blocked", "error") else None  # jamais la sortie d'un test
                 self.log(step, status, started, output, name, args, failed,
                          result["approved"], result["exit_code"])
@@ -230,16 +234,24 @@ class Session:
         if name == "/help":
             print(HELP)
         elif name == "/mode":
-            if value.strip() in MODES[:2]:
-                self.mode = value.strip()
-                print(f"Mode : {self.mode}")
+            mode = value.strip()
+            if mode in MODES[:2]:
+                self.mode = mode
+                print(f"Mode : {ui_term.paint(self.mode, self.mode, sys.stdout)}")
             else:
-                print(f"Usage : /mode <read-only|workspace-write> (actuel : {self.mode})")
+                shown = ui_term.paint(self.mode, self.mode, sys.stdout)
+                print(f"Usage : /mode <read-only|workspace-write> (actuel : {shown})")
         elif name == "/status":
-            print(f"mode    : {self.mode}{' (--yes)' if self.args.yes else ''}\n"
+            mode = ui_term.paint(self.mode, self.mode, sys.stdout)
+            digest_line = f"digest  : {safe(self.digest_status)}"
+            if self.digest_status.endswith("(vérifié)"):
+                digest_line = ui_term.paint(digest_line, "ok", sys.stdout)
+            elif self.digest_status not in ("vérification désactivée", "vérification en cours"):
+                digest_line = ui_term.paint(digest_line, "warning", sys.stdout)
+            print(f"mode    : {mode}{' (--yes)' if self.args.yes else ''}\n"
                   f"racine  : {self.root}\n"
                   f"modèle  : {compiler.MODEL}\n"
-                  f"digest  : {self.digest_status}\n"
+                  f"{digest_line}\n"
                   f"num_ctx : {self.num_ctx}\n"
                   f"journal : {self.log_path}")
         elif name == "/diff":
@@ -255,7 +267,11 @@ class Session:
             self.history.clear()
             print("Conversation oubliée.")
         else:
-            print(f"Commande inconnue : {safe(name)} (/help)")
+            matches = ui_term.suggest(name)
+            if matches:
+                print(ui_term.banner(matches))
+            else:
+                print(f"Commande inconnue : {safe(name)} (/help)")
         return True
 
     def undo(self) -> None:
@@ -277,10 +293,14 @@ class Session:
         print(safe(f"Annulé : {files}"))
 
     def repl(self) -> None:
-        print(f"ai-local CLI, mode {self.mode}, racine {self.root}. /help pour l'aide.")
+        mode = ui_term.paint(self.mode, self.mode, sys.stdout)
+        print(f"ai-local CLI, mode {mode}, racine {self.root}. /help pour l'aide.")
         while True:
+            if warning := self.pending_warning:
+                self.pending_warning = None
+                note(warning, "warning")
             try:
-                line = input("\ncli> ").strip()
+                line = input("\n" + ui_term.PROMPT).strip()
                 if line.startswith("/"):
                     if not self.command(line):
                         return
@@ -322,6 +342,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--digest", default=compiler.PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
     )
+    parser.add_argument("--no-color", action="store_true", help="sans couleurs (comme NO_COLOR)")
+    parser.add_argument("--no-splash", action="store_true", help="sans animation de démarrage")
     parser.add_argument("--log-dir", type=Path, default=agent.LOG_DIR, help="défaut : %(default)s")
     return parser
 
@@ -329,6 +351,8 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.no_color:
+        os.environ["NO_COLOR"] = "1"
     if args.approval_mode == "full-access" and not args.allow_danger:
         parser.error("full-access exige --allow-danger")
     if not args.root.is_dir():
@@ -341,17 +365,32 @@ def main(argv: list[str] | None = None) -> int:
     except ValueError as exc:
         parser.error(f"--allow-test illisible : {exc}")
 
-    warning = compiler.verify_digest(args.digest)
-    if warning:
-        logging.warning(warning)
-    digest_status = warning or (f"{args.digest} (vérifié)" if args.digest else "vérification désactivée")
     args.log_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.log_dir / f"cli-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
-    session = Session(args, log_path, digest_status)
+    use_splash = (
+        args.prompt is None
+        and not args.no_splash
+        and bool(args.digest)
+        and sys.stdin.isatty()
+        and sys.stderr.isatty()
+    )
+    if use_splash:
+        session = Session(args, log_path, "vérification en cours")
+
+        def on_done(warning: str | None) -> None:
+            session.digest_status = warning or f"{args.digest} (vérifié)"
+            session.pending_warning = warning
+
+        ui_term.splash(lambda: compiler.verify_digest(args.digest), on_done, sys.stderr)
+    else:
+        warning = compiler.verify_digest(args.digest)
+        if warning:
+            logging.warning(warning)
+        digest_status = warning or (f"{args.digest} (vérifié)" if args.digest else "vérification désactivée")
+        session = Session(args, log_path, digest_status)
 
     if args.prompt is None:
-        with suppress(ImportError):
-            import readline  # noqa: F401  (historique et édition de ligne)
+        ui_term.setup_readline()
         session.repl()
         return 0
     reason, answer = session.turn(args.prompt)

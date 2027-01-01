@@ -6,6 +6,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -15,8 +16,10 @@ from unittest import mock
 import cli
 import tools_ro
 import tools_rw
+import ui_term
 from test_agent import calls
 from test_compile import FakeOllama
+from test_ui_term import FakeTTY
 
 PATCH = ("ApplyPatch", {"path": "a.py", "old": "x = 1", "new": "x = 2"})
 TEST = ("RunTest", {"command": "python3 -m unittest"})
@@ -268,6 +271,172 @@ class TestSession(Base):
                                  "--log-dir", str(self.tmp / "logs2")])
         self.assertEqual((code, out.getvalue()), (0, "réponse\n"))
         self.assertEqual(len(list((self.tmp / "logs2").glob("cli-*.jsonl"))), 1)
+
+
+class TestTerminalUI(Base):
+    def clean_env(self, **extra: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM")}
+        return {**env, "TERM": "xterm-256color", **extra}
+
+    def test_help_and_commands_match_ui_term(self) -> None:
+        session = self.session()
+        self.assertIn("Tab", cli.HELP)
+        self.assertIn("Ctrl+C", cli.HELP)
+        for name in ui_term.COMMANDS:
+            with self.subTest(command=name):
+                self.assertIn(name, cli.HELP)
+                out = self.command(session, name)
+                self.assertNotIn("Commande inconnue", out)
+
+    def test_partial_command_suggests_without_executing(self) -> None:
+        create = ("ApplyPatch", {"path": "new.py", "old": "", "new": "n\n"})
+        session = self.session(calls(create), {"content": "fin"})
+        self.turn(session, ["y"])
+        out_slash = self.command(session, "/")
+        self.assertEqual(out_slash, ui_term.banner(list(ui_term.COMMANDS)) + "\n")
+        out_st = self.command(session, "/st")
+        self.assertIn("/status", out_st)
+        self.assertNotIn("num_ctx :", out_st)
+        out_un = self.command(session, "/un")
+        self.assertIn("/undo", out_un)
+        self.assertEqual(len(session.undo_stack), 1)
+        self.assertTrue((self.root / "new.py").exists())
+        self.assertIn("Commande inconnue", self.command(session, "/zzz"))
+
+    def test_splash_skipped_for_prompt_no_splash_and_non_tty(self) -> None:
+        cases = (
+            ("prompt", ["--prompt", "q"], True, True),
+            ("no_splash", ["--no-splash"], True, True),
+            ("non_tty_stdin", [], False, True),
+            ("non_tty_stderr", [], True, False),
+            ("empty_digest", ["--digest", ""], True, True),
+        )
+        for label, flags, stdin_tty, stderr_tty in cases:
+            with self.subTest(label=label):
+                stdin = FakeTTY() if stdin_tty else io.StringIO()
+                stderr = FakeTTY() if stderr_tty else io.StringIO()
+                argv = ["--root", str(self.root), "--log-dir", str(self.tmp / f"logs-{label}"), *flags]
+                with (
+                    mock.patch.object(sys, "stdin", stdin),
+                    mock.patch.object(sys, "stderr", stderr),
+                    mock.patch.object(sys, "stdout", io.StringIO()),
+                    mock.patch("ui_term.splash") as splash,
+                    mock.patch("ui_term.setup_readline"),
+                    mock.patch("compile.verify_digest", return_value=None) as verify,
+                    mock.patch("compile.chat", return_value={"content": "ok"}),
+                    mock.patch("builtins.input", side_effect=["/exit"]),
+                ):
+                    code = cli.main(argv)
+                self.assertEqual(code, 0)
+                splash.assert_not_called()
+                verify.assert_called_once()
+
+    def test_repl_with_ttys_uses_splash_and_prints_pending_warning_once(self) -> None:
+        def fake_splash(check, on_done, stream, **_kwargs):
+            self.assertIs(stream, stderr)
+            on_done(check())
+            return True
+
+        stderr = FakeTTY()
+        stdout = FakeTTY()
+        prompts: list[str] = []
+
+        def fake_input(prompt: str) -> str:
+            prompts.append(prompt)
+            return "/status" if len(prompts) == 1 else "/exit"
+
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stdin", FakeTTY()),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch.object(sys, "stderr", stderr),
+            mock.patch("ui_term.splash", side_effect=fake_splash) as splash,
+            mock.patch("ui_term.setup_readline") as setup_rl,
+            mock.patch("compile.verify_digest", return_value="digest inattendu") as verify,
+            mock.patch("builtins.input", side_effect=fake_input),
+        ):
+            code = cli.main(["--root", str(self.root), "--log-dir", str(self.tmp / "logs-tty")])
+        self.assertEqual(code, 0)
+        splash.assert_called_once()
+        setup_rl.assert_called_once()
+        verify.assert_called_once()
+        self.assertEqual(prompts, ["\n" + ui_term.PROMPT, "\n" + ui_term.PROMPT])
+        self.assertEqual(stderr.getvalue().count("digest inattendu"), 1)
+        self.assertIn(ui_term.STYLES["warning"], stderr.getvalue())
+        self.assertIn(ui_term.STYLES["read-only"] + "read-only" + ui_term.RESET, stdout.getvalue())
+        self.assertIn(ui_term.STYLES["warning"] + "digest  : digest inattendu" + ui_term.RESET, stdout.getvalue())
+
+    def test_pending_warning_printed_once_before_prompt(self) -> None:
+        session = self.session()
+        session.pending_warning = "attention tardive"
+        err = io.StringIO()
+        with (
+            mock.patch("builtins.input", side_effect=["/clear", "/exit"]),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(err),
+        ):
+            session.repl()
+        self.assertEqual(err.getvalue().count("attention tardive"), 1)
+        self.assertIsNone(session.pending_warning)
+
+    def test_no_color_flag_disables_colors_on_tty(self) -> None:
+        stderr = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stderr", stderr),
+            mock.patch.object(sys, "stdout", io.StringIO()),
+            mock.patch("compile.verify_digest", return_value=None),
+            mock.patch("compile.chat", return_value={"content": "ok"}),
+        ):
+            code = cli.main([
+                "--root", str(self.root), "--prompt", "q", "--digest", "",
+                "--no-color", "--log-dir", str(self.tmp / "logs-nc"),
+            ])
+            self.assertEqual(code, 0)
+            self.assertEqual(os.environ.get("NO_COLOR"), "1")
+            cli.note("alerte", "error")
+        self.assertNotIn("\033[", stderr.getvalue())
+
+    def test_note_neutralises_escapes_before_colouring_and_styles(self) -> None:
+        stderr = FakeTTY()
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True), mock.patch.object(sys, "stderr", stderr):
+            cli.note("a\x1b[2K\rb", "error")
+        out = stderr.getvalue()
+        self.assertEqual(out, f"{ui_term.STYLES['error']}a\\x1b[2K\\rb{ui_term.RESET}\n")
+
+        session = self.session(calls(PATCH, ("Glob", {"pattern": "*"})), {"content": "fin"}, flags=())
+        stderr2 = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stderr", stderr2),
+        ):
+            session.turn("go")
+        trace = stderr2.getvalue()
+        self.assertIn(f"{ui_term.STYLES['dim']}[1] ApplyPatch", trace)
+        self.assertIn(f"{ui_term.STYLES['error']}    blocked :", trace)
+        self.assertIn(f"{ui_term.STYLES['dim']}[cli] ", trace)
+
+    def test_mode_and_status_colors_on_tty(self) -> None:
+        session = self.session()
+        stdout = FakeTTY()
+        with mock.patch.dict(os.environ, self.clean_env(), clear=True), mock.patch.object(sys, "stdout", stdout):
+            session.command("/mode workspace-write")
+            session.command("/status")
+        out = stdout.getvalue()
+        self.assertIn(f"{ui_term.STYLES['workspace-write']}workspace-write{ui_term.RESET}", out)
+        self.assertIn(f"{ui_term.STYLES['ok']}digest  : abc (vérifié){ui_term.RESET}", out)
+
+    def test_piped_run_contains_no_escape_byte(self) -> None:
+        proc = subprocess.run(
+            ["python3", "cli.py", "--root", str(self.root), "--digest", "",
+             "--log-dir", str(self.tmp / "logs-pipe")],
+            input="/help\n/st\n/mode workspace-write\n/status\n/exit\n",
+            text=True,
+            capture_output=True,
+            check=True,
+        )
+        self.assertNotIn("\x1b", proc.stdout)
+        self.assertNotIn("\x1b", proc.stderr)
 
 
 if __name__ == "__main__":

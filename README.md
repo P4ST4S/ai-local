@@ -71,7 +71,13 @@ python3 cli.py --prompt "où est lu le digest ?"             # un seul tour, pou
 
 Commandes : `/help`, `/mode <read-only|workspace-write>`, `/status`, `/diff`, `/undo`, `/clear`, `/exit`. `Ctrl+C` annule le tour en cours sans fermer la session.
 
-Autres flags : `--allow-dotenv`, `--allow-test CMD` (répétable), `--test-timeout` (60 s), `--max-steps` (8, plafond 10), `--num-ctx` (16384, plancher 8192), `--no-think`, `--digest`, `--log-dir`.
+Autres flags : `--allow-dotenv`, `--allow-test CMD` (répétable), `--test-timeout` (60 s), `--max-steps` (8, plafond 10), `--num-ctx` (16384, plancher 8192), `--no-think`, `--digest`, `--no-color`, `--no-splash`, `--log-dir`.
+
+### Terminal
+
+- **Propositions** : `Tab` complète ou affiche la liste filtrée avec descriptions ; `/` ou une commande partielle suivi d'`Entrée` affiche les propositions sans rien exécuter ; `/mode ` + `Tab` complète le mode.
+- **Couleurs** : désactivées par `NO_COLOR` (même vide), `--no-color`, `TERM=dumb` ou une sortie qui n'est pas un TTY, chaque flux étant évalué séparément (également pour `harness.py`).
+- **Animation de démarrage** : affichée entre 0,4 et 0,8 s pendant la vérification d'Ollama et du digest. Si la vérification est plus longue, elle continue en arrière-plan et son avertissement s'affiche avant le prompt suivant. `--no-splash` la désactive ; elle n'apparaît jamais avec `--prompt`, un `--digest` vide ou sans TTY (la vérification est alors synchrone).
 
 ### Bornes des outils d'écriture
 
@@ -130,7 +136,7 @@ Désactive le raisonnement sur le tool call. Sur cette machine (2 demandes × 2 
 ### Tests (hors ligne)
 
 ```bash
-python3 -m unittest test_cli test_harness test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
+python3 -m unittest test_ui_term test_cli test_harness test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
 ```
 
 Les tests de `bench/` passent par `discover` : `python3 -m unittest bench.test_bench` échoue depuis la racine.

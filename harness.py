@@ -1,7 +1,7 @@
 """Harness CLI : lance agent.py (qui compile le brief via compile.py), lit son journal et vérifie les citations.
 
 Usage : python3 harness.py ask ("demande" | --brief brief.json) [--root DIR] [--json] [--strict-lint]
-                               [--no-think] [--num-ctx N] [--max-steps N]
+                               [--no-think] [--no-color] [--num-ctx N] [--max-steps N]
 
 Codes de sortie : ceux d'agent.py (0, 1, 2, 3, 4). Sans --strict-lint, les warnings de lint sont
 signalés mais ne bloquent pas (l'agent est en lecture seule), comme pour compile.py.
@@ -19,6 +19,7 @@ from pathlib import Path
 
 import compile as compiler
 import tools_ro
+import ui_term
 
 AGENT = Path(__file__).resolve().parent / "agent.py"
 # ponytail: seule la forme « chemin:ligne[-fin] » sans espace est reconnue ; « a.py, ligne 3 » est ignoré.
@@ -94,6 +95,10 @@ def ask(args: argparse.Namespace) -> tuple[dict, str]:
     return report, proc.stderr
 
 
+def _safe(text: str) -> str:
+    return "".join(c if c.isprintable() or c == "\t" else repr(c)[1:-1] for c in text)
+
+
 def render(report: dict) -> str:
     verified, unverified = report["verified_refs"], report["unverified_refs"]
     rows = [
@@ -102,10 +107,11 @@ def render(report: dict) -> str:
         f"tours              : {report['turns']}",
         f"citations          : {len(verified)} existante(s), {len(unverified)} non vérifiée(s)",
     ]
-    rows += [f"  ok {ref}" for ref in verified] + [f"  ?? {ref}" for ref in unverified]
-    rows += report["warnings"]
+    rows += [ui_term.paint(_safe(f"  ok {ref}"), "ok", sys.stdout) for ref in verified]
+    rows += [ui_term.paint(_safe(f"  ?? {ref}"), "warning", sys.stdout) for ref in unverified]
+    rows += [ui_term.paint(_safe(line), "warning", sys.stdout) for line in report["warnings"]]
     if report["error"]:
-        rows.append(f"erreur             : {report['error']}")
+        rows.append(ui_term.paint(_safe(f"erreur             : {report['error']}"), "error", sys.stdout))
     if report["log"]:
         rows.append(f"journal            : {report['log']}")
     if report["answer"]:
@@ -123,9 +129,12 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_argument("--json", action="store_true", help="rapport JSON sur stdout")
     sub.add_argument("--strict-lint", action="store_true", help="refuser le brief au moindre warning (code 3)")
     sub.add_argument("--no-think", action="store_true", help="sans raisonnement (plus rapide)")
+    sub.add_argument("--no-color", action="store_true", help="sans couleurs (comme NO_COLOR)")
     sub.add_argument("--num-ctx", type=int)
     sub.add_argument("--max-steps", type=int)
     args = parser.parse_args(argv)
+    if args.no_color:
+        os.environ["NO_COLOR"] = "1"
 
     report, stderr = ask(args)
     sys.stderr.write(stderr)  # brief à relire et avertissement de digest
