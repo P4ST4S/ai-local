@@ -1,4 +1,4 @@
-"""CLI interactif agentique sur Ollama local (stdlib uniquement).
+"""CLI interactif agentique sur Ollama local (stdlib uniquement, prompt_toolkit facultatif).
 
 Usage : python3 cli.py [--root DIR] [--approval-mode read-only|workspace-write|full-access]
                        [--allow-danger] [--yes] [--allow-dotenv] [--allow-test CMD]
@@ -57,7 +57,7 @@ L'utilisateur peut refuser un appel : n'insiste pas, explique ce que tu aurais f
 
 HELP = (
     f"{ui_term.banner(list(ui_term.COMMANDS))}\n"
-    "Ctrl+C annule le tour en cours. Tab complète les commandes."
+    "Ctrl+C annule le tour en cours. Menu / : ↑/↓, Tab, Entrée, Échap."
 )
 
 

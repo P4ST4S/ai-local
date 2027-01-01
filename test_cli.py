@@ -356,7 +356,7 @@ class TestTerminalUI(Base):
             mock.patch("ui_term.splash", side_effect=fake_splash) as splash,
             mock.patch("ui_term.setup_readline") as setup_rl,
             mock.patch("compile.verify_digest", return_value="digest inattendu") as verify,
-            mock.patch("builtins.input", side_effect=fake_input),
+            mock.patch("ui_term.read_line", side_effect=fake_input),
         ):
             code = cli.main(["--root", str(self.root), "--log-dir", str(self.tmp / "logs-tty")])
         self.assertEqual(code, 0)
@@ -805,259 +805,72 @@ class TestThinking(Base):
                     self.assertNotIn("étape", out)
                 self.assertIn("\r\033[K", out)
 
+    def test_stderr_erase_precedes_stdout_reply(self) -> None:
+        events: list[tuple[str, str]] = []
+        frame_written = threading.Event()
+
+        class RecordingTTY(FakeTTY):
+            def write(self, s: str) -> int:
+                events.append(("stderr", s))
+                if s.startswith("\r") and s != "\r\033[K":
+                    frame_written.set()
+                return super().write(s)
+
+        class RecordingStdout(io.StringIO):
+            def write(self, s: str) -> int:
+                events.append(("stdout", s))
+                return super().write(s)
+
+        stderr = RecordingTTY()
+        stdout = RecordingStdout()
+        stdout_during_spinner: list[str] = []
+        session = self.session(flags=())
+
+        def fake_send(_payload: dict) -> dict:
+            self.assertTrue(frame_written.wait(2.0))
+            stdout_during_spinner.extend(s for stream, s in events if stream == "stdout")
+            return {"content": "réponse"}
+
+        session.send = fake_send
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stderr", stderr),
+            redirect_stdout(stdout),
+        ):
+            session._reply("fais")
+
+        self.assertEqual(stdout_during_spinner, [])
+        erase_idx = max(i for i, (stream, s) in enumerate(events) if stream == "stderr" and s == "\r\033[K")
+        reply_idx = min(i for i, (stream, s) in enumerate(events) if stream == "stdout" and "réponse" in s)
+        self.assertLess(erase_idx, reply_idx)
+
 
 class TestSlashMenu(Base):
     def clean_env(self, **extra: str) -> dict[str, str]:
         env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM")}
         return {**env, "TERM": "xterm-256color", **extra}
 
-    def frame(self, lines: list[str]) -> str:
-        count = len(lines)
-        return "\033D" * count + f"\033[{count}A\0337\r\033[B\033[J" + "\r\n".join(lines) + "\0338"
-
-    def wait_no_new_threads(self, before: set[int | None], timeout: float = 2.0) -> list[threading.Thread]:
-        deadline = time.monotonic() + timeout
-        alive: list[threading.Thread] = []
-        while time.monotonic() < deadline:
-            alive = [t for t in threading.enumerate() if t.ident not in before and t.is_alive()]
-            if not alive:
-                break
-            time.sleep(0.01)
-        return alive
-
-    def test_menu_frame_filtering_exact_lines(self) -> None:
-        size = os.terminal_size((80, 24))
-        all_lines = ui_term.banner(list(ui_term.COMMANDS)).splitlines()
-        self.assertEqual(ui_term.menu_frame("/", False, size), self.frame(all_lines))
-        self.assertEqual(ui_term.menu_frame("/", True, size), self.frame(all_lines))
-        self.assertEqual(
-            ui_term.menu_frame("/s", False, size),
-            self.frame(["/status  mode, modèle, digest, num_ctx, journal"]),
-        )
-        self.assertEqual(
-            ui_term.menu_frame("/mode ", False, size),
-            self.frame(["/mode read-only", "/mode workspace-write"]),
-        )
-        self.assertEqual(ui_term.menu_frame("/zzz", False, size), "")
-        self.assertEqual(ui_term.menu_frame("bonjour", False, size), "")
-        self.assertEqual(ui_term.menu_frame("/zzz", True, size), "\0337\r\033[B\033[J\0338")
-        self.assertEqual(ui_term.menu_frame("bonjour", True, size), "\0337\r\033[B\033[J\0338")
-
-    def test_menu_frame_truncation_and_clear(self) -> None:
-        self.assertEqual(
-            ui_term.menu_frame("/s", False, os.terminal_size((12, 24))),
-            self.frame(["/status  mo"]),
-        )
-        first_three = ui_term.banner(list(ui_term.COMMANDS)).splitlines()[:3]
-        self.assertEqual(
-            ui_term.menu_frame("/", False, os.terminal_size((80, 5))),
-            self.frame(first_three),
-        )
-        for rows in (2, 1, 0):
-            with self.subTest(rows=rows):
-                size = os.terminal_size((80, rows))
-                self.assertEqual(ui_term.menu_frame("/", False, size), "")
-                self.assertEqual(ui_term.menu_frame("/", True, size), "\0337\r\033[B\033[J\0338")
-        self.assertEqual(
-            ui_term.menu_frame("/s", False, os.terminal_size((1, 24))),
-            self.frame([""]),
-        )
-        self.assertEqual(
-            ui_term.menu_frame("/s", False, os.terminal_size((0, 24))),
-            self.frame([""]),
-        )
-
-    def _make_harness(self) -> tuple[FakeTTY, tuple[Any, list[str], dict[str, Any]], threading.Condition]:
-        cond = threading.Condition()
-        writes: list[str] = []
-        state = {"buf": "", "polls": 0}
-
-        class SignalTTY(FakeTTY):
-            def write(self, s: str) -> int:
-                with cond:
-                    count = super().write(s)
-                    writes.append(s)
-                    cond.notify_all()
-                return count
-
-        class FakeReadline:
-            def set(self, text: str) -> None:
-                with cond:
-                    state["buf"] = text
-                    cond.notify_all()
-
-            def get_line_buffer(self) -> str:
-                with cond:
-                    state["polls"] += 1
-                    cond.notify_all()
-                    return state["buf"]
-
-        return SignalTTY(), (FakeReadline(), writes, state), cond
-
-    def test_read_line_shows_filters_and_clears_menu(self) -> None:
-        stdout, (fake_rl, writes, _state), cond = self._make_harness()
-        expected_all = self.frame(ui_term.banner(list(ui_term.COMMANDS)).splitlines())
-        expected_s = self.frame(["/status  mode, modèle, digest, num_ctx, journal"])
-        before = {t.ident for t in threading.enumerate()}
-
-        def fake_input(prompt: str) -> str:
-            self.assertEqual(prompt, "\n" + ui_term.PROMPT)
-            fake_rl.set("/")
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: expected_all in writes, 2.0))
-            fake_rl.set("/s")
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: expected_s in writes, 2.0))
-            return "/status"
-
-        with (
-            mock.patch.dict(os.environ, self.clean_env(), clear=True),
-            mock.patch.dict(sys.modules, {"readline": fake_rl}),
-            mock.patch.object(sys, "stdin", FakeTTY()),
-            mock.patch.object(sys, "stdout", stdout),
-            mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
-            mock.patch("builtins.input", side_effect=fake_input),
-        ):
-            result = ui_term.read_line("\n" + ui_term.PROMPT)
-
-        self.assertEqual(result, "/status")
-        self.assertEqual(self.wait_no_new_threads(before), [])
-        self.assertEqual(writes, [expected_all, expected_s, "\r\033[J"])
-
-    def test_read_line_exception_clears_and_propagates(self) -> None:
-        for exc_type in (KeyboardInterrupt, EOFError):
-            with self.subTest(exc_type=exc_type):
-                stdout, (fake_rl, writes, _state), cond = self._make_harness()
-                expected_all = self.frame(ui_term.banner(list(ui_term.COMMANDS)).splitlines())
-                before = {t.ident for t in threading.enumerate()}
-
-                def fake_input(_prompt: str) -> str:
-                    fake_rl.set("/")
-                    with cond:
-                        self.assertTrue(cond.wait_for(lambda: expected_all in writes, 2.0))
-                    raise exc_type()
-
-                with (
-                    mock.patch.dict(os.environ, self.clean_env(), clear=True),
-                    mock.patch.dict(sys.modules, {"readline": fake_rl}),
-                    mock.patch.object(sys, "stdin", FakeTTY()),
-                    mock.patch.object(sys, "stdout", stdout),
-                    mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
-                    mock.patch("builtins.input", side_effect=fake_input),
-                    self.assertRaises(exc_type),
-                ):
-                    ui_term.read_line("\n" + ui_term.PROMPT)
-
-                self.assertEqual(self.wait_no_new_threads(before), [])
-                self.assertEqual(writes, [expected_all, "\033[J"])
-
-    def test_read_line_ignores_buffer_with_newline(self) -> None:
-        stdout, (fake_rl, writes, state), cond = self._make_harness()
-        expected_all = self.frame(ui_term.banner(list(ui_term.COMMANDS)).splitlines())
-        before = {t.ident for t in threading.enumerate()}
-
-        def fake_input(_prompt: str) -> str:
-            fake_rl.set("/\n")
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: state["polls"] >= 3, 2.0))
-            self.assertEqual(writes, [])
-            fake_rl.set("/")
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: expected_all in writes, 2.0))
-            mark = state["polls"]
-            fake_rl.set("/\n")
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: state["polls"] >= mark + 3, 2.0))
-            self.assertEqual(writes, [expected_all])
-            return "/"
-
-        with (
-            mock.patch.dict(os.environ, self.clean_env(), clear=True),
-            mock.patch.dict(sys.modules, {"readline": fake_rl}),
-            mock.patch.object(sys, "stdin", FakeTTY()),
-            mock.patch.object(sys, "stdout", stdout),
-            mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
-            mock.patch("builtins.input", side_effect=fake_input),
-        ):
-            self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "/")
-
-        self.assertEqual(self.wait_no_new_threads(before), [])
-        self.assertEqual(writes, [expected_all, "\r\033[J"])
-
-    def test_read_line_ignores_stale_buffer_after_interrupt(self) -> None:
-        stdout, (fake_rl, writes, state), cond = self._make_harness()
-        fake_rl.set("/mode ")
-
-        def fake_input(_prompt: str) -> str:
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: state["polls"] >= 4, 2.0))
-            return ""
-
-        with (
-            mock.patch.dict(os.environ, self.clean_env(), clear=True),
-            mock.patch.dict(sys.modules, {"readline": fake_rl}),
-            mock.patch.object(sys, "stdin", FakeTTY()),
-            mock.patch.object(sys, "stdout", stdout),
-            mock.patch("builtins.input", side_effect=fake_input),
-        ):
-            self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "")
-        self.assertEqual(writes, [])
-
     def test_read_line_disabled_for_non_tty_and_no_color(self) -> None:
         cases = (
-            ("non_tty_stdin", io.StringIO, FakeTTY, {}, mock.MagicMock()),
-            ("non_tty_stdout", FakeTTY, io.StringIO, {}, mock.MagicMock()),
-            ("no_color", FakeTTY, FakeTTY, {"NO_COLOR": "1"}, mock.MagicMock()),
-            ("term_dumb", FakeTTY, FakeTTY, {"TERM": "dumb"}, mock.MagicMock()),
-            ("no_readline", FakeTTY, FakeTTY, {}, None),
+            ("non_tty_stdin", io.StringIO, FakeTTY, {}, {}),
+            ("non_tty_stdout", FakeTTY, io.StringIO, {}, {}),
+            ("no_color", FakeTTY, FakeTTY, {"NO_COLOR": "1"}, {}),
+            ("term_dumb", FakeTTY, FakeTTY, {"TERM": "dumb"}, {}),
+            ("no_prompt_toolkit", FakeTTY, FakeTTY, {}, {"prompt_toolkit": None}),
         )
-        for label, stdin_cls, stdout_cls, extra_env, fake_rl in cases:
+        for label, stdin_cls, stdout_cls, extra_env, modules in cases:
             with self.subTest(label=label):
                 stdout = stdout_cls()
                 with (
                     mock.patch.dict(os.environ, self.clean_env(**extra_env), clear=True),
-                    mock.patch.dict(sys.modules, {"readline": fake_rl}),
+                    mock.patch.dict(sys.modules, modules),
                     mock.patch.object(sys, "stdin", stdin_cls()),
                     mock.patch.object(sys, "stdout", stdout),
-                    mock.patch("threading.Thread") as thread_cls,
-                    mock.patch("builtins.input", return_value="ok"),
+                    mock.patch("builtins.input", return_value="ok") as mock_input,
                 ):
                     self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "ok")
-                thread_cls.assert_not_called()
+                mock_input.assert_called_once_with("\n" + ui_term.PROMPT)
                 self.assertEqual(stdout.getvalue(), "")
-
-    def test_complete_silent_during_menu_then_verbose_after(self) -> None:
-        stdout, (fake_rl, writes, _state), cond = self._make_harness()
-        expected_all = self.frame(ui_term.banner(list(ui_term.COMMANDS)).splitlines())
-        before = {t.ident for t in threading.enumerate()}
-
-        def fake_input(_prompt: str) -> str:
-            fake_rl.set("/")
-            with cond:
-                self.assertTrue(cond.wait_for(lambda: expected_all in writes, 2.0))
-            count_before = len(writes)
-            self.assertIsNone(ui_term.complete("/", 0))
-            self.assertEqual(len(writes), count_before)
-            return "/exit"
-
-        with (
-            mock.patch.dict(os.environ, self.clean_env(), clear=True),
-            mock.patch.dict(sys.modules, {"readline": fake_rl}),
-            mock.patch.object(sys, "stdin", FakeTTY()),
-            mock.patch.object(sys, "stdout", stdout),
-            mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
-            mock.patch("builtins.input", side_effect=fake_input),
-        ):
-            self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "/exit")
-            self.assertEqual(self.wait_no_new_threads(before), [])
-            after_out = io.StringIO()
-            with redirect_stdout(after_out):
-                self.assertIsNone(ui_term.complete("/", 0))
-
-        self.assertEqual(
-            after_out.getvalue(),
-            f"\n{ui_term.banner(list(ui_term.COMMANDS))}\n{ui_term.PROMPT}/",
-        )
 
 
 if __name__ == "__main__":

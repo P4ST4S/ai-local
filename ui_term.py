@@ -35,9 +35,8 @@ STYLES: dict[str, str] = {
 _SPINNER = ("|", "/", "-", "\\")
 _SPLASH_LABEL = "ai-local : vérification d'Ollama…"
 _FRAME_S = 0.08
-_MENU_POLL_S = 0.03
-_MENU_CLEAR = "\0337\r\033[B\033[J\0338"
-_menu_active = False
+MENU_ROWS = 6
+_history: Any = None
 
 
 def _common_prefix(items: list[str]) -> str:
@@ -71,6 +70,22 @@ def banner(names: list[str]) -> str:
     return "\n".join(f"{left.ljust(width)}  {desc}" if desc else left for left, desc in rows)
 
 
+def menu_rows(names: list[str], selected: int) -> list[tuple[bool, str]]:
+    """Construit au plus ``MENU_ROWS`` couples (active, texte sans couleur) autour de ``selected``."""
+    if not names:
+        return []
+    selected %= len(names)
+    start = max(0, min(selected - MENU_ROWS + 1, len(names) - MENU_ROWS))
+    width = max(len(name) for name in names)
+    rows: list[tuple[bool, str]] = []
+    for idx in range(start, min(start + MENU_ROWS, len(names))):
+        name = names[idx]
+        desc = COMMANDS[name][1] if name in COMMANDS else ""
+        text = f"{name.ljust(width)}  {desc}" if desc else name
+        rows.append((idx == selected, text))
+    return rows
+
+
 def use_color(stream: Any) -> bool:
     """Indique si les séquences ANSI peuvent être écrites sur ``stream``."""
     if "NO_COLOR" in os.environ or os.environ.get("TERM") == "dumb":
@@ -102,8 +117,6 @@ def complete(text: str, state: int) -> str | None:
     prefix = _common_prefix(matches)
     if len(prefix) > len(text):
         return prefix
-    if _menu_active:
-        return None
     try:
         import readline
     except ImportError:
@@ -115,73 +128,128 @@ def complete(text: str, state: int) -> str | None:
     return None
 
 
-def menu_frame(text: str, shown: bool, size: os.terminal_size) -> str:
-    """Construit la séquence ANSI du menu des commandes slash sous le prompt (sans couleur)."""
-    max_cols = max(size.columns - 1, 0)
-    max_lines = max(size.lines - 2, 0)
-    lines = [line[:max_cols] for line in banner(suggest(text)).splitlines()[:max_lines]]
-    if not lines:
-        return _MENU_CLEAR if shown else ""
-    count = len(lines)
-    return "\033D" * count + f"\033[{count}A\0337\r\033[B\033[J" + "\r\n".join(lines) + "\0338"
-
-
 def read_line(prompt: str) -> str:
-    """Lit une ligne via ``input`` en affichant un menu live des commandes slash si possible."""
+    """Lit une ligne avec menu slash prompt_toolkit si possible, sinon via ``input``."""
     if not (sys.stdin.isatty() and use_color(sys.stdout)):
         return input(prompt)
     try:
-        import readline
+        import prompt_toolkit  # noqa: F401
+        from prompt_toolkit.application import Application
+        from prompt_toolkit.buffer import Buffer
+        from prompt_toolkit.document import Document
+        from prompt_toolkit.filters import Condition, is_done
+        from prompt_toolkit.history import InMemoryHistory
+        from prompt_toolkit.key_binding import KeyBindings
+        from prompt_toolkit.layout import ConditionalContainer, FormattedTextControl, HSplit, Layout, Window
+        from prompt_toolkit.layout.containers import VerticalAlign
+        from prompt_toolkit.layout.controls import BufferControl
+        from prompt_toolkit.layout.processors import BeforeInput
     except ImportError:
         return input(prompt)
 
-    global _menu_active
-    stream = sys.stdout
-    stop = threading.Event()
-    lock = threading.Lock()
-    # Après Ctrl+C, libedit garde l'ancien texte jusqu'à la frappe suivante : ne pas le redessiner.
-    # ponytail: libedit ne signale pas une ligne vidée, le menu reste alors jusqu'à la touche suivante.
-    last = readline.get_line_buffer()
-    shown = False
-    failed = False
+    global _history
+    if _history is None:
+        _history = InMemoryHistory()
 
-    def poll() -> None:
-        nonlocal last, shown
-        while not stop.is_set():
-            buf = readline.get_line_buffer()
-            if "\n" not in buf and buf != last:
-                last = buf
-                frame = menu_frame(buf, shown, shutil.get_terminal_size())
-                if frame:
-                    with lock:
-                        if stop.is_set():
-                            return
-                        try:
-                            stream.write(frame)
-                            stream.flush()
-                        except (OSError, ValueError):
-                            return
-                        shown = frame != _MENU_CLEAR
-            if stop.wait(_MENU_POLL_S):
-                return
+    *head, label = prompt.split("\n")
+    if head:
+        sys.stdout.write("\n".join(head) + "\n")
+        sys.stdout.flush()
 
-    _menu_active = True
-    threading.Thread(target=poll, daemon=True).start()
-    try:
-        return input(prompt)
-    except BaseException:
-        failed = True
-        raise
-    finally:
-        stop.set()
-        _menu_active = False
-        with lock:
-            if shown:
-                try:
-                    stream.write("\033[J" if failed else "\r\033[J")
-                    stream.flush()
-                except (OSError, ValueError):
-                    pass
+    state = {"selected": 0, "dismissed": False}
+    app: Any = None
+
+    def _on_text_changed(_buf: Any) -> None:
+        state["selected"] = 0
+        state["dismissed"] = False
+
+    def _accept(target: Any) -> bool:
+        app.exit(result=target.text)
+        return True
+
+    buf = Buffer(
+        multiline=False,
+        history=_history,
+        accept_handler=_accept,
+        on_text_changed=_on_text_changed,
+    )
+    menu_open = ~is_done & Condition(lambda: not state["dismissed"] and bool(suggest(buf.text)))
+
+    def _move(delta: int) -> None:
+        matches = suggest(buf.text)
+        if matches:
+            state["selected"] = (state["selected"] + delta) % len(matches)
+
+    def _apply_choice(execute: bool) -> None:
+        matches = suggest(buf.text)
+        if not matches:
+            return
+        choice = matches[state["selected"] % len(matches)]
+        takes_arg = bool(COMMANDS.get(choice, ("", ""))[0])
+        text = f"{choice} " if takes_arg else choice
+        buf.document = Document(text, len(text))
+        if execute and not takes_arg:
+            buf.validate_and_handle()
+
+    kb = KeyBindings()
+
+    @kb.add("up", filter=menu_open)
+    def _up(_event: Any) -> None:
+        _move(-1)
+
+    @kb.add("down", filter=menu_open)
+    def _down(_event: Any) -> None:
+        _move(1)
+
+    @kb.add("tab")
+    def _tab(_event: Any) -> None:
+        if not state["dismissed"] and suggest(buf.text):
+            _apply_choice(execute=False)
+
+    @kb.add("enter", filter=menu_open)
+    def _enter(_event: Any) -> None:
+        _apply_choice(execute=True)
+
+    @kb.add("escape", filter=menu_open, eager=True)
+    def _escape(_event: Any) -> None:
+        state["dismissed"] = True
+
+    @kb.add("c-c")
+    def _ctrl_c(event: Any) -> None:
+        event.app.exit(exception=KeyboardInterrupt())
+
+    @kb.add("c-d")
+    def _ctrl_d(_event: Any) -> None:
+        if not buf.text:
+            app.exit(exception=EOFError())
+        else:
+            buf.delete()
+
+    def _menu_fragments() -> list[tuple[str, str]]:
+        cols = max(app.output.get_size().columns - 1, 0)
+        fragments: list[tuple[str, str]] = []
+        for idx, (active, text) in enumerate(menu_rows(suggest(buf.text), state["selected"])):
+            if idx:
+                fragments.append(("", "\n"))
+            fragments.append(("reverse" if active else "dim", text[:cols]))
+        return fragments
+
+    input_window = Window(
+        BufferControl(buffer=buf, input_processors=[BeforeInput(label)]),
+        wrap_lines=True,
+        dont_extend_height=True,
+    )
+    menu_window = ConditionalContainer(
+        Window(FormattedTextControl(_menu_fragments), dont_extend_height=True),
+        filter=menu_open,
+    )
+    app = Application(
+        layout=Layout(HSplit([input_window, menu_window], align=VerticalAlign.TOP)),
+        key_bindings=kb,
+        full_screen=False,
+    )
+    app.ttimeoutlen = 0.05
+    return str(app.run())
 
 
 def setup_readline() -> None:

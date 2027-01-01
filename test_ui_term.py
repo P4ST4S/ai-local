@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import builtins
+import importlib.util
 import io
 import os
 import sys
@@ -12,6 +14,8 @@ from contextlib import redirect_stdout
 from unittest import mock
 
 import ui_term
+
+_HAS_PTK = importlib.util.find_spec("prompt_toolkit") is not None
 
 
 class FakeTTY(io.StringIO):
@@ -210,6 +214,195 @@ class TestSplash(unittest.TestCase):
         finished = ui_term.splash(lambda: (release.wait(), None)[1], lambda _: None, stream, min_s=0.1, max_s=0.5)
         self.assertFalse(finished)
         self.assertTrue(stream.getvalue().endswith("\r\033[K"))
+
+
+class TestMenuRows(unittest.TestCase):
+    def test_limits_alignment_active_and_no_signatures(self) -> None:
+        names = list(ui_term.COMMANDS)
+        rows = ui_term.menu_rows(names, 0)
+        self.assertEqual(len(rows), ui_term.MENU_ROWS)
+        self.assertEqual([active for active, _ in rows], [True, False, False, False, False, False])
+        expected_col = max(len(name) for name in names) + 2
+        for name, (_, text) in zip(names, rows):
+            desc = ui_term.COMMANDS[name][1]
+            self.assertEqual(text.index(desc), expected_col)
+            self.assertNotIn("<", text)
+            self.assertNotIn("\033[", text)
+
+    def test_scrolls_when_last_selected_and_keeps_global_width(self) -> None:
+        names = list(ui_term.COMMANDS)
+        rows = ui_term.menu_rows(names, len(names) - 1)
+        self.assertEqual(len(rows), ui_term.MENU_ROWS)
+        self.assertEqual(sum(active for active, _ in rows), 1)
+        self.assertTrue(rows[-1][0])
+        self.assertTrue(rows[-1][1].startswith("/exit"))
+        expected_col = max(len(name) for name in names) + 2
+        self.assertEqual(rows[-1][1].index(ui_term.COMMANDS["/exit"][1]), expected_col)
+
+    def test_modes_have_no_description_and_empty_list(self) -> None:
+        self.assertEqual(
+            ui_term.menu_rows(["/mode read-only", "/mode workspace-write"], 1),
+            [(False, "/mode read-only"), (True, "/mode workspace-write")],
+        )
+        self.assertEqual(ui_term.menu_rows([], 0), [])
+
+
+class TestReadLineFallback(unittest.TestCase):
+    def clean_env(self, **extra: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM")}
+        return {**env, "TERM": "xterm-256color", **extra}
+
+    def test_fallback_without_importing_prompt_toolkit(self) -> None:
+        cases = (
+            ("non_tty_stdin", io.StringIO, FakeTTY, {}),
+            ("non_tty_stdout", FakeTTY, io.StringIO, {}),
+            ("no_color", FakeTTY, FakeTTY, {"NO_COLOR": "1"}),
+            ("term_dumb", FakeTTY, FakeTTY, {"TERM": "dumb"}),
+        )
+        real_import = builtins.__import__
+        for label, stdin_cls, stdout_cls, extra_env in cases:
+            with self.subTest(label=label):
+                stdout = stdout_cls()
+                imported: list[str] = []
+
+                def spy_import(name: str, *args: object, **kwargs: object) -> object:
+                    imported.append(name)
+                    return real_import(name, *args, **kwargs)  # type: ignore[arg-type]
+
+                with (
+                    mock.patch.dict(os.environ, self.clean_env(**extra_env), clear=True),
+                    mock.patch.object(sys, "stdin", stdin_cls()),
+                    mock.patch.object(sys, "stdout", stdout),
+                    mock.patch("builtins.__import__", side_effect=spy_import),
+                    mock.patch("builtins.input", return_value="ok") as mock_input,
+                ):
+                    self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "ok")
+                mock_input.assert_called_once_with("\n" + ui_term.PROMPT)
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertFalse(any(name.startswith("prompt_toolkit") for name in imported))
+
+    def test_fallback_when_prompt_toolkit_absent(self) -> None:
+        stdout = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.dict(sys.modules, {"prompt_toolkit": None}),
+            mock.patch.object(sys, "stdin", FakeTTY()),
+            mock.patch.object(sys, "stdout", stdout),
+            mock.patch("builtins.input", return_value="ok") as mock_input,
+        ):
+            self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "ok")
+        mock_input.assert_called_once_with("\n" + ui_term.PROMPT)
+        self.assertEqual(stdout.getvalue(), "")
+
+
+@unittest.skipUnless(_HAS_PTK, "prompt_toolkit non installé")
+class TestReadLinePromptToolkit(unittest.TestCase):
+    def setUp(self) -> None:
+        self._old_history = ui_term._history
+        ui_term._history = None
+
+    def tearDown(self) -> None:
+        ui_term._history = self._old_history
+
+    def clean_env(self) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM")}
+        return {**env, "TERM": "xterm-256color"}
+
+    def _run_keys(self, keys: str, prompt: str = "\n" + ui_term.PROMPT) -> tuple[str, str]:
+        from prompt_toolkit.application.current import create_app_session
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output import DummyOutput
+
+        stdout = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stdin", FakeTTY()),
+            mock.patch.object(sys, "stdout", stdout),
+            create_pipe_input() as pipe,
+            create_app_session(input=pipe, output=DummyOutput()),
+        ):
+            pipe.send_text(keys)
+            return ui_term.read_line(prompt), stdout.getvalue()
+
+    def test_selection_tab_submenu_escape_plain_and_history(self) -> None:
+        cases = (
+            ("prefix_enter", "/st\r", "/status"),
+            ("down_to_status", "/\x1b[B\x1b[B\x1b[B\x1b[B\r", "/status"),
+            ("up_wraps_to_exit", "/\x1b[A\r", "/exit"),
+            ("tab_then_enter", "/st\t\r", "/status"),
+            ("run_arg", "/ru\rx\r", "/run x"),
+            ("mode_submenu", "/mo\r\x1b[B\r", "/mode workspace-write"),
+            ("escape_keeps_slash", "/\x1b\r", "/"),
+            ("plain_text", "bonjour\r", "bonjour"),
+            ("unknown_command", "/zzz\r", "/zzz"),
+            ("tab_closed_noop", "bonjour\t\r", "bonjour"),
+        )
+        for label, keys, expected in cases:
+            with self.subTest(label=label):
+                result, written = self._run_keys(keys)
+                self.assertEqual(result, expected)
+                self.assertEqual(written, "\n")
+
+        self.assertEqual(self._run_keys("\x1b[A\r")[0], "bonjour")
+
+    def test_ctrl_c_and_ctrl_d(self) -> None:
+        with self.assertRaises(KeyboardInterrupt):
+            self._run_keys("/\x03")
+        with self.assertRaises(EOFError):
+            self._run_keys("\x04")
+        self.assertEqual(self._run_keys("ab\x1b[D\x1b[D\x04\r")[0], "b")
+
+    def test_vt100_cleanup_after_ctrl_c_and_exit(self) -> None:
+        from prompt_toolkit.application.current import create_app_session
+        from prompt_toolkit.data_structures import Size
+        from prompt_toolkit.input import create_pipe_input
+        from prompt_toolkit.output.vt100 import Vt100_Output
+
+        descriptions = [desc for _, desc in ui_term.COMMANDS.values()]
+        for label, follow_up, expected_exc in (
+            ("ctrl_c", "\x03", KeyboardInterrupt),
+            ("exit", "exit\r", None),
+        ):
+            with self.subTest(label=label):
+                menu_drawn = threading.Event()
+
+                class Sink(io.StringIO):
+                    def write(self, s: str) -> int:
+                        count = super().write(s)
+                        if "cette aide" in self.getvalue():
+                            menu_drawn.set()
+                        return count
+
+                sink = Sink()
+                out = Vt100_Output(sink, lambda: Size(rows=24, columns=80), term="xterm-256color", enable_cpr=False)
+                with (
+                    mock.patch.dict(os.environ, self.clean_env(), clear=True),
+                    mock.patch.object(sys, "stdin", FakeTTY()),
+                    mock.patch.object(sys, "stdout", FakeTTY()),
+                    create_pipe_input() as pipe,
+                    create_app_session(input=pipe, output=out),
+                ):
+                    def feed() -> None:
+                        pipe.send_text("/")
+                        menu_drawn.wait(2.0)
+                        pipe.send_text(follow_up)
+
+                    sender = threading.Thread(target=feed, daemon=True)
+                    sender.start()
+                    if expected_exc is not None:
+                        with self.assertRaises(expected_exc):
+                            ui_term.read_line("\n" + ui_term.PROMPT)
+                    else:
+                        self.assertEqual(ui_term.read_line("\n" + ui_term.PROMPT), "/exit")
+                    sender.join(timeout=2.0)
+
+                self.assertTrue(menu_drawn.is_set())
+                raw = sink.getvalue()
+                last_clear = max(raw.rfind("\x1b[J"), raw.rfind("\x1b[0J"))
+                self.assertGreaterEqual(last_clear, 0)
+                tail = raw[last_clear:]
+                for desc in descriptions:
+                    self.assertNotIn(desc, tail)
 
 
 if __name__ == "__main__":
