@@ -79,7 +79,10 @@ class TestApproval(Base):
         self.assertEqual(self.text(), "x = 1\ny = 1\n")
         self.assertEqual(
             [t["function"]["name"] for t in self.fake.payloads[0]["tools"]],
-            ["Read", "Grep", "Glob", "Outline"],
+            [
+                "Read", "Grep", "Glob", "Outline", "Clock", "EnvInfo",
+                "GitInspect", "TaskState", "MemoryRead", "MemoryAppend", "DelegateSubagent",
+            ],
         )
         first, second, last = self.records()
         for record in (first, second):
@@ -1519,6 +1522,444 @@ for line in sys.stdin:
 
         with self.assertRaises(tools_ro.ToolError):
             tools_rw.mcp_call(["/commande/inexistante/mcp"], "boom", {}, self.root, timeout=5)
+
+
+class TestFactsFastPath(Base):
+    """Tests du fast-path Clock/EnvInfo et de la règle d'ancrage."""
+
+    def test_fast_facts_positive_and_negative(self) -> None:
+        clock_prompts = (
+            "quelle heure est-il ?",
+            "quel jour sommes-nous ?",
+            "on est quel jour ?",
+            "quelle est la date d'aujourd'hui ?",
+            "date",
+            "what time is it?",
+            "Bonjour, quelle heure est-il ? merci",
+            "salut, quelle est la date d'aujourd'hui, svp ?",
+        )
+        env_prompts = (
+            "quel OS ?",
+            "quelle version de python ?",
+            "quel modèle utilises-tu ?",
+            "dans quel dossier es-tu ?",
+            "environnement",
+            "Hello, quel OS ? thanks",
+            "bonsoir, quelle version de python, s'il te plaît ?",
+        )
+        negative_prompts = (
+            "à quelle date a été ajouté cli.py ?",
+            "quelle heure dans logs/ ?",
+            "date.py",
+            "quelle version de python dans pyproject.toml ?",
+            "bonjour",
+            "?",
+            "",
+            "lis cli.py",
+        )
+        for text in clock_prompts:
+            with self.subTest(text=text, expected="Clock"):
+                self.assertEqual(cli.fast_facts(text), "Clock")
+        for text in env_prompts:
+            with self.subTest(text=text, expected="EnvInfo"):
+                self.assertEqual(cli.fast_facts(text), "EnvInfo")
+        for text in negative_prompts:
+            with self.subTest(text=text, expected=None):
+                self.assertIsNone(cli.fast_facts(text))
+
+    def test_clock_and_env_fast_path_payload_and_single_call(self) -> None:
+        reply = {
+            "content": "Données lues.",
+            "tool_calls": [{"function": {"name": "Glob", "arguments": {"pattern": "**/*"}}}],
+        }
+        clock_session = self.session(reply, flags=())
+        with mock.patch("tools_ro.clock", return_value="2027-01-01T12:00:00+01:00 (vendredi)"):
+            with redirect_stderr(self.err):
+                self.assertEqual(clock_session.turn("quelle heure est-il ?"), ("final", "Données lues."))
+        self.assertEqual(len(self.fake.payloads), 1)
+        payload = self.fake.payloads[0]
+        self.assertNotIn("tools", payload)
+        self.assertIs(payload["think"], False)
+        sys_msg = payload["messages"][0]["content"]
+        self.assertIn("2027-01-01T12:00:00+01:00 (vendredi)", sys_msg)
+        self.assertIn("uniquement", sys_msg)
+        self.assertEqual([r["tool_name"] for r in self.records()], [None])
+
+        subprocess.run(["git", "-C", str(self.root), "checkout", "-qb", "demo-branch"], check=True)
+        env_session = self.session(reply, flags=())
+        with redirect_stderr(self.err):
+            self.assertEqual(env_session.turn("quel OS ?"), ("final", "Données lues."))
+        self.assertEqual(len(self.fake.payloads), 1)
+        env_payload = self.fake.payloads[0]
+        self.assertNotIn("tools", env_payload)
+        self.assertIs(env_payload["think"], False)
+        env_sys = env_payload["messages"][0]["content"]
+        self.assertIn(platform.python_version(), env_sys)
+        self.assertIn("mode : read-only", env_sys)
+        self.assertIn(f"modèle : {cli.compiler.MODEL}", env_sys)
+        self.assertIn("branche git : demo-branch", env_sys)
+
+        think_session = self.session({"content": "ok"}, flags=("--think",))
+        with redirect_stderr(self.err):
+            self.assertEqual(think_session.turn("date"), ("final", "ok"))
+        self.assertIs(self.fake.payloads[0]["think"], True)
+
+    def test_run_forces_loop_on_fast_facts_and_system_anchor(self) -> None:
+        session = self.session({"content": "boucle"}, flags=())
+        with redirect_stderr(self.err):
+            self.assertEqual(session.turn("quelle heure est-il ?", force_agent=True), ("final", "boucle"))
+        self.assertIn("tools", self.fake.payloads[0])
+        sys_prompt = self.fake.payloads[0]["messages"][0]["content"]
+        self.assertIn("Clock", sys_prompt)
+        self.assertIn("EnvInfo", sys_prompt)
+        self.assertIn("GitInspect", sys_prompt)
+        self.assertIn("bench/", sys_prompt)
+        self.assertIn("logs/", sys_prompt)
+
+
+class TestHooksAndState(Base):
+    """Tests des hooks pre_tool/post_tool, compression RunTest, secrets, archives et état local."""
+
+    def test_run_test_long_output_compressed_and_exact_log_readable(self) -> None:
+        (self.root / "test_big.py").write_text(
+            "import unittest\n"
+            "class T(unittest.TestCase):\n"
+            "    def test_big(self):\n"
+            "        for i in range(1, 201):\n"
+            "            print(f'LIGNE_{i:03d}_OK')\n"
+            "        print('MARQUEUR_FINAL_UNIQUE')\n",
+            encoding="utf-8",
+        )
+        cmd = ("RunTest", {"command": "python3 -m unittest test_big"})
+        # 1er appel : RunTest ; 2e : Read sur le log exact ; 3e : Read sur un fichier frère (refusé)
+        log_file = self.log.with_suffix("") / "001-RunTest.log"
+        log_file.parent.mkdir(parents=True, exist_ok=True)
+        sibling = log_file.parent / "sibling.log"
+        sibling.write_text("SECRET_SIBLING\n", encoding="utf-8")
+
+        session = self.session(
+            calls(cmd),
+            calls(("Read", {"path": str(log_file), "offset": 195, "limit": 10})),
+            calls(("Read", {"path": str(sibling)})),
+            {"content": "fini"},
+            flags=("--approval-mode", "workspace-write", "--yes"),
+        )
+        with mock.patch.object(tools_rw, "run_test", wraps=tools_rw.run_test) as spy:
+            self.assertEqual(self.turn(session)[0], "final")
+        self.assertEqual(spy.call_args.args[3], 1_000_000)
+
+        # La sortie compressée est renvoyée au modèle et affichée sur stderr
+        test_msg = self.fake.payloads[1]["messages"][-1]["content"]
+        self.assertIn("[compressé :", test_msg)
+        self.assertIn(str(log_file), test_msg)
+        self.assertNotIn("LIGNE_100_OK", test_msg)
+        self.assertIn("[compressé :", self.err.getvalue())
+        self.assertNotIn("LIGNE_100_OK", self.err.getvalue())
+
+        # Le fichier complet existe et Read sur le chemin exact réussit sans préfixe archive
+        self.assertTrue(log_file.exists())
+        full = log_file.read_text(encoding="utf-8")
+        self.assertIn("LIGNE_100_OK", full)
+        self.assertIn("MARQUEUR_FINAL_UNIQUE", full)
+        read_msg = self.fake.payloads[2]["messages"][-1]["content"]
+        self.assertIn("LIGNE_195_OK", read_msg)
+        self.assertIn("MARQUEUR_FINAL_UNIQUE", read_msg)
+        self.assertNotIn("archive :", read_msg)
+
+        # Un chemin frère hors racine est refusé
+        sibling_msg = self.fake.payloads[3]["messages"][-1]["content"]
+        self.assertIn("refusé", sibling_msg)
+        self.assertNotIn("SECRET_SIBLING", sibling_msg)
+
+        # Un lien symbolique pointant vers le log compressé est refusé
+        link_to_log = self.root / "log_link.log"
+        link_to_log.symlink_to(log_file)
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            session.pre_tool("Read", {"path": str(link_to_log)}, session.tools())
+
+    def test_pre_tool_refuses_dotenv_and_symlink_for_read(self) -> None:
+        (self.root / ".env").write_text("SECRET=1\n", encoding="utf-8")
+        (self.root / "link.py").symlink_to(self.root / "a.py")
+        session = self.session(flags=("--approval-mode", "workspace-write", "--allow-dotenv"))
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            session.pre_tool("Read", {"path": ".env"}, session.tools())
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            session.pre_tool("Read", {"path": "link.py"}, session.tools())
+        # --allow-dotenv autorise uniquement ApplyPatch
+        session.pre_tool("ApplyPatch", {"path": ".env", "old": "SECRET=1", "new": "SECRET=2"}, session.tools())
+        with self.assertRaises(tools_ro.ToolError):
+            session.pre_tool("Read", "pas-un-objet", session.tools())
+        with self.assertRaises(tools_ro.ToolDenied):
+            session.pre_tool("OutilInconnu", {}, session.tools())
+
+    def test_post_tool_trace_fields_no_output_and_secret_masking(self) -> None:
+        sentinel = "SENTINEL_CONTENU_UNIQUE_9876"
+        (self.root / "data.txt").write_text(f"{sentinel}\n", encoding="utf-8")
+        secret = "sk-verysecret123456"
+        session = self.session(
+            calls(("Read", {"path": "data.txt"})),
+            calls(("MemoryAppend", {"text": f"clé {secret}"})),
+            {"content": "ok"},
+            flags=("--approval-mode", "workspace-write"),
+        )
+        self.assertEqual(self.turn(session)[0], "final")
+        read_rec, mem_rec, _final = self.records()
+        for key in ("step", "tool_name", "args", "status", "duration_ms", "output_chars",
+                    "turn", "approval_mode", "approved", "exit_code"):
+            self.assertIn(key, read_rec)
+        raw_log = self.log.read_text(encoding="utf-8")
+        self.assertNotIn(sentinel, raw_log)
+        self.assertNotIn(secret, raw_log)
+        self.assertNotIn(secret, self.err.getvalue())
+        self.assertEqual(mem_rec["args"], "[masqué]")
+        self.assertIn("[masqué]", self.err.getvalue())
+
+    def test_archive_prefix_for_bench_and_logs_not_for_own_compressed_log(self) -> None:
+        for directory in ("bench", "logs"):
+            (self.root / directory).mkdir()
+            (self.root / directory / "old.py").write_text("def x():\n    pass\n", encoding="utf-8")
+        # Journal de session placé dans root/logs/
+        own_log_dir = self.root / "logs"
+        args = cli.build_parser().parse_args(["--root", str(self.root), "--approval-mode", "workspace-write", "--yes"])
+        self.fake = FakeOllama(
+            calls(("Read", {"path": "bench/old.py"})),
+            calls(("Grep", {"pattern": "def x", "path": "logs"})),
+            calls(("Glob", {"pattern": "bench/*.py"})),
+            calls(("Outline", {"path": "bench/old.py"})),
+            calls(("RunTest", {"command": "python3 -m unittest test_long"})),
+            {"content": "fin"},
+        )
+        (self.root / "test_long.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test_l(self):\n"
+            "        for i in range(150): print(f'row {i}')\n",
+            encoding="utf-8",
+        )
+        session = cli.Session(args, own_log_dir / "cli-own.jsonl", "abc (vérifié)", send=self.fake)
+        self.assertEqual(self.turn(session)[0], "final")
+        for idx in range(1, 5):
+            msg = self.fake.payloads[idx]["messages"][-1]["content"]
+            self.assertTrue(msg.startswith(cli.ARCHIVE_PREFIX), f"idx={idx}: {msg!r}")
+
+        # Lecture du propre journal compressé situé sous root/logs/ : pas de préfixe archive
+        own_compressed = next(iter(session.compressed_logs))
+        res = session.call("Read", {"path": own_compressed})
+        res = session.post_tool(9, "Read", {"path": own_compressed}, res, time.monotonic())
+        self.assertEqual(res["status"], "ok")
+        self.assertFalse(res["output"].startswith(cli.ARCHIVE_PREFIX))
+
+    def test_read_only_state_no_ai_local_memory_approval_and_clear(self) -> None:
+        session = self.session(
+            calls(("TaskState", {"action": "add", "title": "t1"})),
+            calls(("MemoryAppend", {"text": "note session"})),
+            calls(("MemoryRead", {})),
+            {"content": "ok"},
+            flags=(),
+        )
+        # Aucune question posée en lecture seule
+        self.assertEqual(self.turn(session, answers=[])[0], "final")
+        self.assertFalse((self.root / ".ai-local").exists())
+        mem_msg = self.fake.payloads[3]["messages"][-1]["content"]
+        self.assertTrue(mem_msg.startswith(cli.MEMORY_HEADER))
+        self.assertIn("note session", mem_msg)
+        # La mémoire n'est jamais injectée automatiquement dans le message système
+        self.assertNotIn("note session", self.fake.payloads[0]["messages"][0]["content"])
+
+        # /clear conserve les tâches et les notes
+        self.command(session, "/clear")
+        self.assertEqual(session.history, [])
+        self.assertIn("t1", session.state.tasks({"action": "list"}, persist=False))
+        self.assertIn("note session", session.state.read_notes(persist=False))
+
+        # En workspace-write, MemoryAppend demande confirmation en affichant la note
+        rw_session = self.session(calls(("MemoryAppend", {"text": "note persistante"})), {"content": "ok"})
+        self.assertEqual(self.turn(rw_session, answers=["n"])[0], "final")
+        self.assertFalse((self.root / ".ai-local").exists())
+
+        rw_session2 = self.session(calls(("MemoryAppend", {"text": "note persistante"})), {"content": "ok"})
+        self.assertEqual(self.turn(rw_session2, answers=["y"])[0], "final")
+        self.assertIn("note persistante", (self.root / ".ai-local" / "memory.md").read_text(encoding="utf-8"))
+
+
+class TestSubagent(Base):
+    """Tests du sous-agent borné DelegateSubagent."""
+
+    def test_subagent_blocked_on_write_tools_even_in_full_access(self) -> None:
+        session = self.session(
+            calls(("DelegateSubagent", {"task": "tente de modifier", "max_steps": 2})),
+            calls(
+                PATCH,
+                TEST,
+                ("MemoryAppend", {"text": "x"}),
+                ("TaskState", {"action": "add", "title": "x"}),
+                ("DelegateSubagent", {"task": "récursion"}),
+            ),
+            {"content": "tout refusé"},
+            {"content": "synthèse"},
+            flags=("--approval-mode", "full-access", "--yes"),
+        )
+        session.history = [{"role": "user", "content": "SECRET_HISTORY"}, {"role": "assistant", "content": "ok"}]
+        self.assertEqual(self.turn(session)[0], "final")
+        self.assertEqual(self.text(), "x = 1\ny = 1\n")
+
+        # Outils strictement limités à SUBAGENT_TOOLS et historique isolé
+        sub_payload = self.fake.payloads[1]
+        self.assertEqual([t["function"]["name"] for t in sub_payload["tools"]], list(cli.SUBAGENT_TOOLS))
+        self.assertNotIn("SECRET_HISTORY", json.dumps(sub_payload["messages"]))
+        self.assertIn(cli.READ_ONLY_RIGHTS, sub_payload["messages"][0]["content"])
+        self.assertIn(cli.ANCHOR_RULE, sub_payload["messages"][0]["content"])
+
+        sub_records = [r for r in self.records() if r.get("subagent") is True]
+        self.assertEqual(len(sub_records), 5)
+        self.assertTrue(all(r["status"] == "blocked" for r in sub_records))
+        # Le tour principal reçoit bien la réponse finale du sous-agent
+        self.assertEqual(self.fake.payloads[3]["messages"][-1]["content"], "tout refusé")
+
+    def test_subagent_step_limit_quota_and_error_reason(self) -> None:
+        # max_steps=1 strict (1 appel modèle seulement) et erreur nommant le motif
+        s1 = self.session(
+            calls(("DelegateSubagent", {"task": "boucle", "max_steps": 1})),
+            calls(("Read", {"path": "a.py"})),
+            {"content": "parent"},
+        )
+        self.assertEqual(self.turn(s1)[0], "final")
+        self.assertEqual(len(self.fake.payloads), 3)
+        sub_result = self.fake.payloads[2]["messages"][-1]["content"]
+        self.assertIn("max_steps", sub_result)
+
+        # max_steps=99 est borné à 4 (3 appels outils + forced_final à l'étape 4)
+        s_clamp = self.session(
+            calls(("DelegateSubagent", {"task": "quatre max", "max_steps": 99})),
+            calls(("Read", {"path": "a.py"})),
+            calls(("Read", {"path": "a.py"})),
+            calls(("Read", {"path": "a.py"})),
+            {"content": "forcé"},
+            {"content": "parent"},
+        )
+        self.assertEqual(self.turn(s_clamp)[0], "final")
+        self.assertEqual(len(self.fake.payloads), 6)
+        self.assertNotIn("tools", self.fake.payloads[4])
+        self.assertEqual(self.fake.payloads[5]["messages"][-1]["content"], "forcé")
+
+        # Quota : 2 délégations max par tour
+        self.log.unlink()
+        s2 = self.session(
+            calls(
+                ("DelegateSubagent", {"task": "un", "max_steps": 0}),
+                ("DelegateSubagent", {"task": "deux", "max_steps": 99}),
+                ("DelegateSubagent", {"task": "trois"}),
+            ),
+            {"content": "r1"},
+            {"content": "r2"},
+            {"content": "fin"},
+        )
+        self.assertEqual(self.turn(s2)[0], "final")
+        records = [r for r in self.records() if r["tool_name"] == "DelegateSubagent"]
+        self.assertEqual([r["status"] for r in records], ["ok", "ok", "blocked"])
+
+    def test_subagent_counters_isolated_and_keyboard_interrupt(self) -> None:
+        session = self.session(
+            calls(("Read", {"path": "sub/miss1.py"})),
+            calls(("DelegateSubagent", {"task": "lecture"})),
+            calls(("Read", {"path": "a.py"})),
+            {"content": "sub ok"},
+            calls(("Read", {"path": "sub/miss2.py"})),
+            {"content": "synthèse"},
+            flags=("--max-steps", "6"),
+        )
+        self.assertEqual(self.turn(session), ("forced_final", "synthèse"))
+        self.assertNotIn("tools", self.fake.payloads[-1])
+
+        interrupt_session = self.session(flags=())
+        interrupt_session.send = mock.Mock(
+            side_effect=[calls(("DelegateSubagent", {"task": "stop"})), KeyboardInterrupt]
+        )
+        with redirect_stderr(self.err):
+            self.assertEqual(interrupt_session.turn("go"), ("interrupted", ""))
+
+
+class TestMcpIntegration(Base):
+    """Tests d'intégration de McpCall et --mcp-config dans le CLI."""
+
+    def test_mcp_refused_by_default_and_not_offered(self) -> None:
+        for flags in ((), ("--approval-mode", "workspace-write"), ("--approval-mode", "full-access")):
+            with self.subTest(flags=flags):
+                session = self.session(
+                    calls(("McpCall", {"server": "s", "tool": "t"})), {"content": "fin"}, flags=flags
+                )
+                self.assertNotIn("McpCall", session.tools())
+                self.assertEqual(self.turn(session)[0], "final")
+                rec = [r for r in self.records() if r["tool_name"] == "McpCall"][-1]
+                self.assertEqual(rec["status"], "blocked")
+                self.assertIn("McpCall désactivé", rec["error"])
+
+    def test_mcp_allowlisted_denied_and_approved_and_cli_flag(self) -> None:
+        cfg_path = self.tmp / "mcp.json"
+        cfg = {"servers": {"demo": {"command": ["echo"], "tools": ["ping"]}}}
+        cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+        loaded = tools_rw.load_mcp_config(cfg_path, self.root)
+
+        args = cli.build_parser().parse_args([
+            "--root", str(self.root), "--approval-mode", "workspace-write", "--test-timeout", "12",
+        ])
+        self.fake = FakeOllama(
+            calls(("McpCall", {"server": "demo", "tool": "ping", "arguments": {"q": "a\x1b[2K\u202e"}})),
+            {"content": "refusé"},
+        )
+        session = cli.Session(args, self.log, "abc (vérifié)", send=self.fake, mcp=loaded)
+        self.assertIn("McpCall", session.tools())
+        prompts: list[str] = []
+
+        def fake_ask(question: str) -> bool:
+            prompts.append(question)
+            return False
+
+        with (
+            mock.patch.object(session, "approve", side_effect=fake_ask),
+            mock.patch.object(tools_rw, "mcp_call") as spy,
+            redirect_stderr(self.err),
+        ):
+            self.assertEqual(session.turn("appelle mcp")[0], "final")
+        spy.assert_not_called()
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("demo", prompts[0])
+        self.assertIn("ping", prompts[0])
+        self.assertNotIn("\x1b", prompts[0])
+        self.assertNotIn("\u202e", prompts[0])
+        self.assertIn("\\u202e", prompts[0])
+        rec = [r for r in self.records() if r["tool_name"] == "McpCall"][0]
+        self.assertEqual((rec["status"], rec["approved"]), ("denied", False))
+
+        # Approbation MCP : mcp_call reçoit --test-timeout
+        approved_session = cli.Session(args, self.log, "abc (vérifié)", send=FakeOllama(
+            calls(("McpCall", {"server": "demo", "tool": "ping", "arguments": {"n": 1}})),
+            {"content": "ok"},
+        ), mcp=loaded)
+        with (
+            mock.patch.object(approved_session, "approve", return_value=True),
+            mock.patch.object(tools_rw, "mcp_call", return_value="pong") as spy,
+            redirect_stderr(self.err),
+        ):
+            self.assertEqual(approved_session.turn("appelle")[0], "final")
+        spy.assert_called_once_with(["echo"], "ping", {"n": 1}, self.root, 12.0)
+
+        # Configuration sous la racine refusée par cli.main (exit 2)
+        bad_cfg = self.root / "mcp.json"
+        bad_cfg.write_text(json.dumps(cfg), encoding="utf-8")
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            cli.main(["--root", str(self.root), "--mcp-config", str(bad_cfg), "--prompt", "q", "--digest", ""])
+        self.assertEqual(stop.exception.code, 2)
+
+        # Configuration valide chargée par cli.main
+        with (
+            mock.patch("compile.chat", return_value={"content": "ok"}),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main([
+                "--root", str(self.root), "--mcp-config", str(cfg_path),
+                "--prompt", "q", "--digest", "", "--log-dir", str(self.tmp / "logs-mcp"),
+            ])
+        self.assertEqual(code, 0)
 
 
 if __name__ == "__main__":
