@@ -82,9 +82,13 @@ Autres flags : `--allow-dotenv`, `--allow-test CMD` (répétable), `--test-timeo
 
 ### Terminal
 
-- **Propositions** : `Tab` complète ou affiche la liste filtrée avec descriptions ; `/` ou une commande partielle suivi d'`Entrée` affiche les propositions sans rien exécuter ; `/mode ` + `Tab` complète le mode.
+- **Propositions** : en TTY couleur, taper `/` affiche et filtre en direct sous le prompt la liste des commandes avec
+  descriptions (`Tab` complète, `/mode ` + `Tab` complète le mode) ; avec `NO_COLOR`, `--no-color`, `TERM=dumb` ou
+  hors TTY, repli sur `Tab` et `/` ou commande partielle suivi d'`Entrée` (sans rien exécuter).
 - **Couleurs** : désactivées par `NO_COLOR` (même vide), `--no-color`, `TERM=dumb` ou une sortie qui n'est pas un TTY, chaque flux étant évalué séparément (également pour `harness.py`).
 - **Animation de démarrage** : affichée entre 0,4 et 0,8 s pendant la vérification d'Ollama et du digest. Si la vérification est plus longue, elle continue en arrière-plan et son avertissement s'affiche avant le prompt suivant. `--no-splash` la désactive ; elle n'apparaît jamais avec `--prompt`, un `--digest` vide ou sans TTY (la vérification est alors synchrone).
+- **Animation de réflexion** : affichée sur `stderr` (temps écoulé, étape en mode agent), puis effacée en fin d'appel ;
+  désactivée par `--no-splash`, `--no-color`, `NO_COLOR` ou hors TTY.
 
 ### Bornes des outils d'écriture
 

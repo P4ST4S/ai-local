@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import threading
 import time
@@ -34,6 +35,9 @@ STYLES: dict[str, str] = {
 _SPINNER = ("|", "/", "-", "\\")
 _SPLASH_LABEL = "ai-local : vérification d'Ollama…"
 _FRAME_S = 0.08
+_MENU_POLL_S = 0.03
+_MENU_CLEAR = "\0337\r\033[B\033[J\0338"
+_menu_active = False
 
 
 def _common_prefix(items: list[str]) -> str:
@@ -98,6 +102,8 @@ def complete(text: str, state: int) -> str | None:
     prefix = _common_prefix(matches)
     if len(prefix) > len(text):
         return prefix
+    if _menu_active:
+        return None
     try:
         import readline
     except ImportError:
@@ -107,6 +113,75 @@ def complete(text: str, state: int) -> str | None:
     sys.stdout.write(f"\n{banner(matches)}\n{PROMPT}{line}")
     sys.stdout.flush()
     return None
+
+
+def menu_frame(text: str, shown: bool, size: os.terminal_size) -> str:
+    """Construit la séquence ANSI du menu des commandes slash sous le prompt (sans couleur)."""
+    max_cols = max(size.columns - 1, 0)
+    max_lines = max(size.lines - 2, 0)
+    lines = [line[:max_cols] for line in banner(suggest(text)).splitlines()[:max_lines]]
+    if not lines:
+        return _MENU_CLEAR if shown else ""
+    count = len(lines)
+    return "\033D" * count + f"\033[{count}A\0337\r\033[B\033[J" + "\r\n".join(lines) + "\0338"
+
+
+def read_line(prompt: str) -> str:
+    """Lit une ligne via ``input`` en affichant un menu live des commandes slash si possible."""
+    if not (sys.stdin.isatty() and use_color(sys.stdout)):
+        return input(prompt)
+    try:
+        import readline
+    except ImportError:
+        return input(prompt)
+
+    global _menu_active
+    stream = sys.stdout
+    stop = threading.Event()
+    lock = threading.Lock()
+    # Après Ctrl+C, libedit garde l'ancien texte jusqu'à la frappe suivante : ne pas le redessiner.
+    # ponytail: libedit ne signale pas une ligne vidée, le menu reste alors jusqu'à la touche suivante.
+    last = readline.get_line_buffer()
+    shown = False
+    failed = False
+
+    def poll() -> None:
+        nonlocal last, shown
+        while not stop.is_set():
+            buf = readline.get_line_buffer()
+            if "\n" not in buf and buf != last:
+                last = buf
+                frame = menu_frame(buf, shown, shutil.get_terminal_size())
+                if frame:
+                    with lock:
+                        if stop.is_set():
+                            return
+                        try:
+                            stream.write(frame)
+                            stream.flush()
+                        except (OSError, ValueError):
+                            return
+                        shown = frame != _MENU_CLEAR
+            if stop.wait(_MENU_POLL_S):
+                return
+
+    _menu_active = True
+    threading.Thread(target=poll, daemon=True).start()
+    try:
+        return input(prompt)
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        stop.set()
+        _menu_active = False
+        with lock:
+            if shown:
+                try:
+                    stream.write("\033[J" if failed else "\r\033[J")
+                    stream.flush()
+                except (OSError, ValueError):
+                    pass
 
 
 def setup_readline() -> None:
@@ -171,3 +246,51 @@ def splash(
         stream.write("\r\033[K")
         stream.flush()
     return done.is_set()
+
+
+class Thinking:
+    """Affiche une ligne d'animation sur ``stream`` pendant un appel bloquant."""
+
+    def __init__(self, stream: Any, label: str = "réflexion…", enabled: bool = True) -> None:
+        self._stream = stream
+        self._label = label
+        self._enabled = enabled
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def _run(self, started: float) -> None:
+        frame = 0
+        while True:
+            cols = max(shutil.get_terminal_size().columns - 1, 0)
+            elapsed = int(time.monotonic() - started)
+            text = f"{_SPINNER[frame % len(_SPINNER)]} {self._label} {elapsed}s"[:cols]
+            with self._lock:
+                if self._stop.is_set():
+                    return
+                try:
+                    self._stream.write(f"\r{text}\033[K")
+                    self._stream.flush()
+                except (OSError, ValueError):
+                    return
+            frame += 1
+            if self._stop.wait(_FRAME_S):
+                return
+
+    def __enter__(self) -> Thinking:
+        if self._enabled and use_color(self._stream):
+            self._stop.clear()
+            self._thread = threading.Thread(target=self._run, args=(time.monotonic(),), daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        if self._thread is None:
+            return
+        self._stop.set()
+        with self._lock:
+            try:
+                self._stream.write("\r\033[K")
+                self._stream.flush()
+            except (OSError, ValueError):
+                pass

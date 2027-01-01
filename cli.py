@@ -199,7 +199,8 @@ class Session:
         messages = [{"role": "system", "content": CHAT_SYSTEM}, *self.history, {"role": "user", "content": prompt}]
         started = time.monotonic()
         try:
-            message = send(self._payload(messages, think=self.args.think))
+            with ui_term.Thinking(sys.stderr, enabled=not self.args.no_splash):
+                message = send(self._payload(messages, think=self.args.think))
         except compiler.CompileError as exc:
             self.log(1, "model_error", started, error=str(exc))
             return "model_error", str(exc)
@@ -250,7 +251,8 @@ class Session:
             payload = self._payload(messages, think=not self.args.no_think, tools=tools)
             started = time.monotonic()
             try:
-                message = send(payload)
+                with ui_term.Thinking(sys.stderr, f"réflexion… étape {step}/{limit}", enabled=not self.args.no_splash):
+                    message = send(payload)
             except compiler.CompileError as exc:
                 self.log(step, "model_error", started, error=str(exc))
                 return "model_error", str(exc)
@@ -386,7 +388,7 @@ class Session:
                 self.pending_warning = None
                 note(warning, "warning")
             try:
-                line = input("\n" + ui_term.PROMPT).strip()
+                line = ui_term.read_line("\n" + ui_term.PROMPT).strip()
                 if line.startswith("/"):
                     if not self.command(line):
                         return
@@ -427,7 +429,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--digest", default=compiler.PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
     )
     parser.add_argument("--no-color", action="store_true", help="sans couleurs (comme NO_COLOR)")
-    parser.add_argument("--no-splash", action="store_true", help="sans animation de démarrage")
+    parser.add_argument("--no-splash", action="store_true", help="sans animations (démarrage et réflexion)")
     parser.add_argument("--log-dir", type=Path, default=agent.LOG_DIR, help="défaut : %(default)s")
     return parser
 
