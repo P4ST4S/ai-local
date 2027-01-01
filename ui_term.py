@@ -5,8 +5,10 @@ from __future__ import annotations
 import os
 import shutil
 import sys
+import termios
 import threading
 import time
+from contextlib import suppress
 from typing import Any, Callable
 
 PROMPT = "cli> "
@@ -201,6 +203,17 @@ def read_line(prompt: str) -> str:
     def _down(_event: Any) -> None:
         _move(1)
 
+    # Une commande rappelée de l'historique n'ouvre pas le menu, qui capturerait les ↑/↓ suivants.
+    @kb.add("up", filter=~menu_open)
+    def _history_up(_event: Any) -> None:
+        buf.auto_up()
+        state["dismissed"] = True
+
+    @kb.add("down", filter=~menu_open)
+    def _history_down(_event: Any) -> None:
+        buf.auto_down()
+        state["dismissed"] = True
+
     @kb.add("tab")
     def _tab(_event: Any) -> None:
         if not state["dismissed"] and suggest(buf.text):
@@ -231,6 +244,8 @@ def read_line(prompt: str) -> str:
         for idx, (active, text) in enumerate(menu_rows(suggest(buf.text), state["selected"])):
             if idx:
                 fragments.append(("", "\n"))
+            if active:  # garde la ligne active visible si le terminal a moins de lignes que le menu
+                fragments.append(("[SetCursorPosition]", ""))
             fragments.append(("reverse" if active else "dim", text[:cols]))
         return fragments
 
@@ -316,6 +331,17 @@ def splash(
     return done.is_set()
 
 
+def _mute_echo() -> list[Any] | None:
+    """Coupe l'écho du clavier (Ctrl+C reste actif) et retourne les réglages à restaurer."""
+    with suppress(OSError, ValueError, termios.error):
+        saved = termios.tcgetattr(sys.stdin)
+        muted = [*saved]
+        muted[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(sys.stdin, termios.TCSANOW, muted)
+        return saved
+    return None
+
+
 class Thinking:
     """Affiche une ligne d'animation sur ``stream`` pendant un appel bloquant."""
 
@@ -326,6 +352,7 @@ class Thinking:
         self._stop = threading.Event()
         self._lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._saved_tty: list[Any] | None = None
 
     def _run(self, started: float) -> None:
         frame = 0
@@ -348,6 +375,7 @@ class Thinking:
     def __enter__(self) -> Thinking:
         if self._enabled and use_color(self._stream):
             self._stop.clear()
+            self._saved_tty = _mute_echo()  # une frappe se mêlerait à l'animation
             self._thread = threading.Thread(target=self._run, args=(time.monotonic(),), daemon=True)
             self._thread.start()
         return self
@@ -356,9 +384,11 @@ class Thinking:
         if self._thread is None:
             return
         self._stop.set()
-        with self._lock:
-            try:
+        try:
+            with self._lock, suppress(OSError, ValueError):
                 self._stream.write("\r\033[K")
                 self._stream.flush()
-            except (OSError, ValueError):
-                pass
+        finally:
+            if self._saved_tty is not None:
+                with suppress(OSError, ValueError, termios.error):
+                    termios.tcsetattr(sys.stdin, termios.TCSANOW, self._saved_tty)

@@ -6,7 +6,9 @@ import builtins
 import importlib.util
 import io
 import os
+import pty
 import sys
+import termios
 import threading
 import time
 import unittest
@@ -345,6 +347,11 @@ class TestReadLinePromptToolkit(unittest.TestCase):
 
         self.assertEqual(self._run_keys("\x1b[A\r")[0], "bonjour")
 
+    def test_history_walks_past_slash_commands(self) -> None:
+        for line in ("premier", "/status", "/exit"):
+            self._run_keys(line + "\r")
+        self.assertEqual(self._run_keys("\x1b[A" * 3 + "\r")[0], "premier")
+
     def test_ctrl_c_and_ctrl_d(self) -> None:
         with self.assertRaises(KeyboardInterrupt):
             self._run_keys("/\x03")
@@ -403,6 +410,27 @@ class TestReadLinePromptToolkit(unittest.TestCase):
                 tail = raw[last_clear:]
                 for desc in descriptions:
                     self.assertNotIn(desc, tail)
+
+    def test_menu_opens_with_existing_history(self) -> None:
+        self._run_keys("bonjour\r")
+        self.assertEqual(self._run_keys("/\x1b[A\r")[0], "/exit")
+
+
+class TestThinkingEcho(unittest.TestCase):
+    def test_echo_is_off_during_spinner_and_restored_after_interrupt(self) -> None:
+        master, slave = pty.openpty()
+        self.addCleanup(os.close, master)
+        env = {k: v for k, v in os.environ.items() if k != "NO_COLOR"}
+        with (
+            open(slave) as stdin,
+            mock.patch.object(sys, "stdin", stdin),
+            mock.patch.dict(os.environ, {**env, "TERM": "xterm-256color"}, clear=True),
+        ):
+            before = termios.tcgetattr(stdin)
+            with self.assertRaises(KeyboardInterrupt), ui_term.Thinking(FakeTTY()):
+                self.assertFalse(termios.tcgetattr(stdin)[3] & termios.ECHO)
+                raise KeyboardInterrupt
+            self.assertEqual(termios.tcgetattr(stdin), before)
 
 
 if __name__ == "__main__":
