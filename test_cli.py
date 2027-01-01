@@ -1,4 +1,4 @@
-"""Tests hors ligne du CLI interactif et des outils d'écriture (Ollama simulé)."""
+"""Offline tests for the interactive CLI and write tools (mocked Ollama)."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ TEST = ("RunTest", {"command": "python3 -m unittest"})
 
 
 class Base(unittest.TestCase):
-    """root/ est un dépôt git ; secret.txt est à côté, hors racine."""
+    """root/ is a git repo; secret.txt sits next to it, outside root."""
 
     def setUp(self) -> None:
         temp = tempfile.TemporaryDirectory()
@@ -53,10 +53,10 @@ class Base(unittest.TestCase):
     def session(self, *replies: dict, flags: tuple[str, ...] = ("--approval-mode", "workspace-write")) -> cli.Session:
         args = cli.build_parser().parse_args(["--root", str(self.root), *flags])
         self.fake = FakeOllama(*replies)
-        return cli.Session(args, self.log, "abc (vérifié)", send=self.fake)
+        return cli.Session(args, self.log, "abc (verified)", send=self.fake)
 
     def turn(self, session: cli.Session, answers: list | None = None) -> tuple[str, str]:
-        """Un tour ; `answers` répond aux [y/N], et une question imprévue fait échouer le test."""
+        """Run one turn; `answers` replies to [y/N], and an unexpected prompt fails the test."""
         with mock.patch("builtins.input", side_effect=answers or []), redirect_stderr(self.err):
             return session.turn("fais")
 
@@ -95,7 +95,7 @@ class TestApproval(Base):
             with self.subTest(reply=reply):
                 self.turn(self.session(calls(PATCH), {"content": "fin"}), [reply])
                 self.assertTrue(self.text().startswith(expected))
-        self.assertIn("-x = 1", self.err.getvalue())  # le diff est montré avant la question
+        self.assertIn("-x = 1", self.err.getvalue())  # diff is shown before the prompt
         patches = [r for r in self.records() if r["tool_name"] == "ApplyPatch"]
         self.assertEqual([(r["status"], r["approved"]) for r in patches], [("denied", False)] * 3 + [("ok", True)])
 
@@ -151,7 +151,7 @@ class TestPatch(Base):
                 "diff --git a/n/b.py b/n/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/n/b.py\n@@ -0,0 +1 @@\n+z = 0\n")
         report = tools_rw.apply_changes(self.root, self.patch({"diff": diff}), 4000)
         self.assertEqual((self.text(), self.text("n/b.py")), ("x = 1\ny = 3\n", "z = 0\n"))
-        self.assertIn("?? n/b.py", report)  # vérification git après écriture
+        self.assertIn("?? n/b.py", report)  # git check after write
 
     def test_ambiguous_or_unsupported_patches_change_nothing(self) -> None:
         (self.root / "a.py").write_text("y\ny\n", encoding="utf-8")
@@ -187,7 +187,7 @@ class TestUndo(Base):
         self.assertFalse((self.root / "new.py").exists())
         self.command(session, "/undo")
         self.assertEqual(self.text(), "x = 1\ny = 1\n")
-        self.assertIn("Rien à annuler", self.command(session, "/undo"))
+        self.assertIn("Nothing to undo", self.command(session, "/undo"))
 
     def test_undo_does_not_overwrite_later_edits(self) -> None:
         session = self.session(calls(PATCH), {"content": "fin"})
@@ -241,7 +241,7 @@ class TestRunTest(Base):
 class TestSession(Base):
     def test_status(self) -> None:
         out = self.command(self.session(flags=("--num-ctx", "2048")), "/status")
-        for expected in ("read-only", cli.compiler.MODEL, "abc (vérifié)", "num_ctx : 8192", str(self.log)):
+        for expected in ("read-only", cli.compiler.MODEL, "abc (verified)", "num_ctx : 8192", str(self.log)):
             self.assertIn(expected, out)
 
     def test_diff_and_help(self) -> None:
@@ -298,7 +298,7 @@ class TestTerminalUI(Base):
             with self.subTest(command=name):
                 self.assertIn(name, cli.HELP)
                 out = self.command(session, name)
-                self.assertNotIn("Commande inconnue", out)
+                self.assertNotIn("Unknown command", out)
 
     def test_partial_command_suggests_without_executing(self) -> None:
         create = ("ApplyPatch", {"path": "new.py", "old": "", "new": "n\n"})
@@ -313,7 +313,7 @@ class TestTerminalUI(Base):
         self.assertIn("/undo", out_un)
         self.assertEqual(len(session.undo_stack), 1)
         self.assertTrue((self.root / "new.py").exists())
-        self.assertIn("Commande inconnue", self.command(session, "/zzz"))
+        self.assertIn("Unknown command", self.command(session, "/zzz"))
 
     def test_splash_skipped_for_prompt_no_splash_and_non_tty(self) -> None:
         cases = (
@@ -425,7 +425,7 @@ class TestTerminalUI(Base):
             session.turn("go")
         trace = stderr2.getvalue()
         self.assertIn(f"{ui_term.STYLES['dim']}[1] ApplyPatch", trace)
-        self.assertIn(f"{ui_term.STYLES['error']}    blocked :", trace)
+        self.assertIn(f"{ui_term.STYLES['error']}    blocked:", trace)
         self.assertIn(f"{ui_term.STYLES['dim']}[cli] ", trace)
 
     def test_mode_and_status_colors_on_tty(self) -> None:
@@ -436,7 +436,7 @@ class TestTerminalUI(Base):
             session.command("/status")
         out = stdout.getvalue()
         self.assertIn(f"{ui_term.STYLES['workspace-write']}workspace-write{ui_term.RESET}", out)
-        self.assertIn(f"{ui_term.STYLES['ok']}digest  : abc (vérifié){ui_term.RESET}", out)
+        self.assertIn(f"{ui_term.STYLES['ok']}digest  : abc (verified){ui_term.RESET}", out)
 
     def test_piped_run_contains_no_escape_byte(self) -> None:
         proc = subprocess.run(
@@ -543,7 +543,7 @@ class TestChatFastPath(Base):
                 self.assertEqual(self.fake.payloads[0]["messages"][-1], {"role": "user", "content": "hello"})
                 self.assertEqual(session.history[0], {"role": "user", "content": "hello"})
                 self.assertIn("réponse", out.getvalue())
-                self.assertEqual(out.getvalue().count(f"Usage : {prefix} <demande>"), 2)
+                self.assertEqual(out.getvalue().count(f"Usage: {prefix} <request>"), 2)
 
             with self.subTest(mode="prompt", prefix=prefix):
                 fake = FakeOllama({"content": "ok"})
@@ -567,7 +567,7 @@ class TestChatFastPath(Base):
                 self.assertEqual(stop.exception.code, 2)
 
         session = self.session(flags=())
-        self.assertIn("Commande inconnue : /runner", self.command(session, "/runner x"))
+        self.assertIn("Unknown command: /runner", self.command(session, "/runner x"))
         self.assertEqual(len(self.fake.payloads), 0)
 
 
@@ -736,7 +736,7 @@ class TestThinking(Base):
             self.assertEqual(session.turn("fais"), ("interrupted", ""))
         self.assertEqual(stdout.getvalue(), "")
         out = stderr.getvalue()
-        self.assertIn("réflexion…", out)
+        self.assertIn("thinking…", out)
         clear_idx = out.rfind("\r\033[K")
         trace_idx = out.find("[cli]")
         self.assertGreaterEqual(clear_idx, 0)
@@ -790,7 +790,7 @@ class TestThinking(Base):
 
     def test_step_label_for_agent_and_absent_for_chat(self) -> None:
         cases = (
-            ("agent", "fais", ("--max-steps", "4"), "réflexion… étape 1/4", True),
+            ("agent", "fais", ("--max-steps", "4"), "thinking… step 1/4", True),
             ("chat", "hello", (), "thinking…", False),
         )
         for label, prompt, flags, expected, has_step in cases:
@@ -811,7 +811,7 @@ class TestThinking(Base):
                 out = stderr.getvalue()
                 self.assertIn(expected, out)
                 if not has_step:
-                    self.assertNotIn("étape", out)
+                    self.assertNotIn("step", out)
                 self.assertIn("\r\033[K", out)
 
     def test_stderr_erase_precedes_stdout_reply(self) -> None:
@@ -883,7 +883,7 @@ class TestSlashMenu(Base):
 
 
 class TestReadToolsAndCompression(Base):
-    """Tests de garde de chemin, Clock, EnvInfo, Outline et compression de sortie."""
+    """Tests for path guard, Clock, EnvInfo, Outline, and output compression."""
 
     def test_is_dotenv_casefolded(self) -> None:
         for parts in ((".env",), (".ENV",), (".Env.local",), ("sub", ".env.prod")):
@@ -921,12 +921,12 @@ class TestReadToolsAndCompression(Base):
             with self.subTest(tool=tool_name, args=args), self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
                 tools_ro.run_tool(self.root, list(tools_ro.TOOLS), tool_name, args, 2000)
 
-        # allow_dotenv autorise .env direct mais refuse toujours un symlink vers .env
+        # allow_dotenv allows direct .env but still refuses a symlink to .env
         self.assertEqual(tools_ro.resolve_safe(self.root, ".env", allow_dotenv=True), self.root / ".env")
         with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
             tools_ro.resolve_safe(self.root, "env_link", allow_dotenv=True)
 
-        # Les parcours ne révèlent ni .env ni les symlinks internes
+        # Traversals reveal neither .env nor internal symlinks
         self.assertEqual(tools_ro.grep(self.root, 2000, "SECRET_TOKEN"), "(aucune correspondance)")
         self.assertEqual(tools_ro.grep(self.root, 2000, "LOCAL_TOKEN"), "(aucune correspondance)")
         self.assertEqual(tools_ro.grep(self.root, 2000, "marqueur"), "sub/real.py:1: marqueur = 1")
@@ -1071,14 +1071,14 @@ class TestReadToolsAndCompression(Base):
                 tools_ro.run_tool(self.root, [denied], denied, {}, 1000)
 
     def test_compress_output_short_long_huge_line_and_mode(self) -> None:
-        # Sortie courte : inchangée, aucun fichier créé
+        # Short output: unchanged, no file created
         short = "ligne 1\nligne 2\n"
         short_path = self.tmp / "archive" / "short.log"
         self.assertEqual(tools_ro.compress_output(short, short_path), short)
         self.assertFalse(short_path.exists())
         self.assertFalse(short_path.parent.exists())
 
-        # Sortie longue avec erreurs au milieu
+        # Long output with errors in the middle
         rows = [f"ligne {i:03d}" for i in range(1, 201)]
         rows[49] = "ERROR: connexion interrompue"
         rows[79] = "échec de la validation"
@@ -1111,12 +1111,12 @@ class TestReadToolsAndCompression(Base):
         self.assertIn("ligne 171", summary)
         self.assertIn("ligne 200", summary)
         self.assertIn("[…]", summary)
-        # Pas de doublons entre parties
+        # No duplicates across sections
         self.assertEqual(summary.count("ligne 001"), 1)
         self.assertEqual(summary.count("ligne 200"), 1)
         self.assertEqual(summary.count("ERROR: connexion interrompue"), 1)
 
-        # Une seule ligne énorme
+        # A single huge line
         huge_line = "A" * 20000
         huge_path = self.tmp / "nested" / "huge.log"
         huge_summary = tools_ro.compress_output(huge_line, huge_path)
@@ -1126,7 +1126,7 @@ class TestReadToolsAndCompression(Base):
         self.assertEqual(len(huge_lines), 2)
         self.assertEqual(huge_lines[1], "A" * 300)
 
-        # Beaucoup de lignes longues (> 8000 caractères potentiels) : en-tête et fin prioritaires
+        # Many long lines (> 8000 chars potential): head and tail take priority
         wide_rows = [f"{i:03d}:" + ("x" * 400) for i in range(1, 151)]
         wide_path = self.tmp / "nested" / "wide.log"
         wide_summary = tools_ro.compress_output("\n".join(wide_rows), wide_path)
@@ -1138,7 +1138,7 @@ class TestReadToolsAndCompression(Base):
 
 
 class TestStateAndGitInspect(Base):
-    """Tests de check_target/.ai-local, looks_secret, State et GitInspect."""
+    """Tests for check_target/.ai-local, looks_secret, State, and GitInspect."""
 
     def test_check_target_refuses_ai_local_and_in_root_symlinks(self) -> None:
         (self.root / ".ai-local").mkdir()
@@ -1150,7 +1150,7 @@ class TestStateAndGitInspect(Base):
             tools_rw.plan_patch(self.root, {"diff": "--- /dev/null\n+++ b/.ai-local/x\n@@ -0,0 +1 @@\n+x\n"})
         with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
             tools_rw.check_target(self.root, "in_link.py", allow_dotenv=True)
-        # plan_test utilise désormais resolve_safe (refuse symlink et .env)
+        # plan_test now uses resolve_safe (refuses symlinks and .env)
         (self.root / ".env").write_text("K=1\n", encoding="utf-8")
         for cmd in ("python3 -m unittest discover -s in_link.py", "python3 -m unittest discover -s .env"):
             with self.subTest(cmd=cmd), self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
@@ -1216,7 +1216,7 @@ class TestStateAndGitInspect(Base):
         self.assertIn("memo session", state.read_notes(persist=False))
         self.assertNotIn("memo session", (state_dir / "memory.md").read_text(encoding="utf-8"))
 
-        # Passage à persist=True : les données de session ne sont pas perdues
+        # Switching to persist=True: session data is not lost
         self.assertIn("#2 [doing] tâche session", state.tasks({"action": "update", "id": "2", "status": "doing"}, True))
         self.assertEqual((state_dir / ".gitignore").read_text(encoding="utf-8").strip(), "*")
         disk_tasks = json.loads((state_dir / "tasks.json").read_text(encoding="utf-8"))
@@ -1283,7 +1283,7 @@ class TestStateAndGitInspect(Base):
             with self.subTest(note=bad_note), self.assertRaises(tools_ro.ToolError):
                 state.append(bad_note, persist=False)
 
-        # Fichier tasks.json corrompu préservé
+        # Corrupt tasks.json file is preserved
         state_dir = self.root / ".ai-local"
         state_dir.mkdir()
         corrupt = b"{pas du json"
@@ -1295,7 +1295,7 @@ class TestStateAndGitInspect(Base):
             corrupt_state.tasks({"action": "add", "title": "ne doit pas écraser"}, persist=True)
         self.assertEqual((state_dir / "tasks.json").read_bytes(), corrupt)
 
-        # Symlink dans .ai-local et dossier .ai-local symbolique refusés
+        # Symlink inside .ai-local and symlinked .ai-local dir are refused
         (state_dir / "tasks.json").unlink()
         outside = self.tmp / "outside.json"
         outside.write_text("[]", encoding="utf-8")
@@ -1332,7 +1332,7 @@ class TestStateAndGitInspect(Base):
 
 
 class TestMcpClient(Base):
-    """Tests de configuration, allowlist et protocole stdio MCP (modern, legacy, silent)."""
+    """Tests for MCP config, allowlist, and stdio protocol (modern, legacy, silent)."""
 
     def write_script(self, name: str, body: str) -> Path:
         path = self.tmp / name
@@ -1346,7 +1346,7 @@ class TestMcpClient(Base):
         loaded = tools_rw.load_mcp_config(cfg_path, self.root)
         self.assertEqual(loaded["demo"]["tools"], ["ping"])
 
-        # Configuration sous la racine (ou lien symbolique vers la racine) refusée
+        # Config under root (or symlink pointing into root) is refused
         in_root = self.root / "mcp.json"
         in_root.write_text(json.dumps(valid), encoding="utf-8")
         link_to_root = self.tmp / "mcp_link.json"
@@ -1499,7 +1499,7 @@ for line in sys.stdin:
             tools_rw.mcp_call([sys.executable, str(err_script)], "boom", {}, self.root, timeout=5)
         self.assertLessEqual(len(str(err.exception)), 500)
 
-        # Erreur JSON-RPC coupée à 500 caractères et limite de taille dépassée
+        # JSON-RPC error truncated to 500 chars and size limit exceeded
         rpc_err_script = self.write_script(
             "mcp_rpc_err.py",
             """import json, sys
@@ -1525,7 +1525,7 @@ for line in sys.stdin:
 
 
 class TestFactsFastPath(Base):
-    """Tests du fast-path Clock/EnvInfo et de la règle d'ancrage."""
+    """Tests for the Clock/EnvInfo fast path and anchoring rule."""
 
     def test_fast_facts_positive_and_negative(self) -> None:
         clock_prompts = (
@@ -1618,7 +1618,7 @@ class TestFactsFastPath(Base):
 
 
 class TestHooksAndState(Base):
-    """Tests des hooks pre_tool/post_tool, compression RunTest, secrets, archives et état local."""
+    """Tests for pre_tool/post_tool hooks, RunTest compression, secrets, archives, and local state."""
 
     def test_run_test_long_output_compressed_and_exact_log_readable(self) -> None:
         (self.root / "test_big.py").write_text(
@@ -1631,7 +1631,7 @@ class TestHooksAndState(Base):
             encoding="utf-8",
         )
         cmd = ("RunTest", {"command": "python3 -m unittest test_big"})
-        # 1er appel : RunTest ; 2e : Read sur le log exact ; 3e : Read sur un fichier frère (refusé)
+        # 1st call: RunTest; 2nd: Read on exact log; 3rd: Read on sibling file (refused)
         log_file = self.log.with_suffix("") / "001-RunTest.log"
         log_file.parent.mkdir(parents=True, exist_ok=True)
         sibling = log_file.parent / "sibling.log"
@@ -1648,7 +1648,7 @@ class TestHooksAndState(Base):
             self.assertEqual(self.turn(session)[0], "final")
         self.assertEqual(spy.call_args.args[3], cli.RUN_TEST_MAX_CHARS)
 
-        # La sortie compressée est renvoyée au modèle et affichée sur stderr
+        # Compressed output is sent to the model and printed on stderr
         test_msg = self.fake.payloads[1]["messages"][-1]["content"]
         self.assertIn("[compressé :", test_msg)
         self.assertIn(str(log_file), test_msg)
@@ -1656,7 +1656,7 @@ class TestHooksAndState(Base):
         self.assertIn("[compressé :", self.err.getvalue())
         self.assertNotIn("LIGNE_100_OK", self.err.getvalue())
 
-        # Le fichier complet existe et Read sur le chemin exact réussit sans préfixe archive
+        # Full file exists and Read on exact path succeeds without archive prefix
         self.assertTrue(log_file.exists())
         full = log_file.read_text(encoding="utf-8")
         self.assertIn("LIGNE_100_OK", full)
@@ -1666,12 +1666,12 @@ class TestHooksAndState(Base):
         self.assertIn("MARQUEUR_FINAL_UNIQUE", read_msg)
         self.assertNotIn("archive :", read_msg)
 
-        # Un chemin frère hors racine est refusé
+        # A sibling path outside root is refused
         sibling_msg = self.fake.payloads[3]["messages"][-1]["content"]
         self.assertIn("refusé", sibling_msg)
         self.assertNotIn("SECRET_SIBLING", sibling_msg)
 
-        # Un lien symbolique pointant vers le log compressé est refusé
+        # A symlink pointing to the compressed log is refused
         link_to_log = self.root / "log_link.log"
         link_to_log.symlink_to(log_file)
         with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
@@ -1685,7 +1685,7 @@ class TestHooksAndState(Base):
             session.pre_tool("Read", {"path": ".env"}, session.tools())
         with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
             session.pre_tool("Read", {"path": "link.py"}, session.tools())
-        # --allow-dotenv autorise uniquement ApplyPatch
+        # --allow-dotenv allows ApplyPatch only
         session.pre_tool("ApplyPatch", {"path": ".env", "old": "SECRET=1", "new": "SECRET=2"}, session.tools())
         with self.assertRaises(tools_ro.ToolError):
             session.pre_tool("Read", "pas-un-objet", session.tools())
@@ -1711,14 +1711,14 @@ class TestHooksAndState(Base):
         self.assertNotIn(sentinel, raw_log)
         self.assertNotIn(secret, raw_log)
         self.assertNotIn(secret, self.err.getvalue())
-        self.assertEqual(mem_rec["args"], "[masqué]")
-        self.assertIn("[masqué]", self.err.getvalue())
+        self.assertEqual(mem_rec["args"], "[masked]")
+        self.assertIn("[masked]", self.err.getvalue())
 
     def test_archive_prefix_for_bench_and_logs_not_for_own_compressed_log(self) -> None:
         for directory in ("bench", "logs"):
             (self.root / directory).mkdir()
             (self.root / directory / "old.py").write_text("def x():\n    pass\n", encoding="utf-8")
-        # Journal de session placé dans root/logs/
+        # Session log placed inside root/logs/
         own_log_dir = self.root / "logs"
         args = cli.build_parser().parse_args(["--root", str(self.root), "--approval-mode", "workspace-write", "--yes"])
         self.fake = FakeOllama(
@@ -1734,13 +1734,13 @@ class TestHooksAndState(Base):
             "        for i in range(150): print(f'row {i}')\n",
             encoding="utf-8",
         )
-        session = cli.Session(args, own_log_dir / "cli-own.jsonl", "abc (vérifié)", send=self.fake)
+        session = cli.Session(args, own_log_dir / "cli-own.jsonl", "abc (verified)", send=self.fake)
         self.assertEqual(self.turn(session)[0], "final")
         for idx in range(1, 5):
             msg = self.fake.payloads[idx]["messages"][-1]["content"]
             self.assertTrue(msg.startswith(cli.ARCHIVE_PREFIX), f"idx={idx}: {msg!r}")
 
-        # Lecture du propre journal compressé situé sous root/logs/ : pas de préfixe archive
+        # Reading own compressed log under root/logs/: no archive prefix
         own_compressed = next(iter(session.compressed_logs))
         res = session.call("Read", {"path": own_compressed})
         res = session.post_tool(9, "Read", {"path": own_compressed}, res, time.monotonic())
@@ -1755,22 +1755,22 @@ class TestHooksAndState(Base):
             {"content": "ok"},
             flags=(),
         )
-        # Aucune question posée en lecture seule
+        # No prompt asked in read-only mode
         self.assertEqual(self.turn(session, answers=[])[0], "final")
         self.assertFalse((self.root / ".ai-local").exists())
         mem_msg = self.fake.payloads[3]["messages"][-1]["content"]
         self.assertTrue(mem_msg.startswith(cli.MEMORY_HEADER))
         self.assertIn("note session", mem_msg)
-        # La mémoire n'est jamais injectée automatiquement dans le message système
+        # Memory is never injected automatically into the system message
         self.assertNotIn("note session", self.fake.payloads[0]["messages"][0]["content"])
 
-        # /clear conserve les tâches et les notes
+        # /clear keeps tasks and notes
         self.command(session, "/clear")
         self.assertEqual(session.history, [])
         self.assertIn("t1", session.state.tasks({"action": "list"}, persist=False))
         self.assertIn("note session", session.state.read_notes(persist=False))
 
-        # En workspace-write, MemoryAppend demande confirmation en affichant la note
+        # In workspace-write, MemoryAppend asks confirmation while showing the note
         rw_session = self.session(calls(("MemoryAppend", {"text": "note persistante"})), {"content": "ok"})
         self.assertEqual(self.turn(rw_session, answers=["n"])[0], "final")
         self.assertFalse((self.root / ".ai-local").exists())
@@ -1781,7 +1781,7 @@ class TestHooksAndState(Base):
 
 
 class TestSubagent(Base):
-    """Tests du sous-agent borné DelegateSubagent."""
+    """Tests for the bounded DelegateSubagent subagent."""
 
     def test_subagent_blocked_on_write_tools_even_in_full_access(self) -> None:
         session = self.session(
@@ -1801,7 +1801,7 @@ class TestSubagent(Base):
         self.assertEqual(self.turn(session)[0], "final")
         self.assertEqual(self.text(), "x = 1\ny = 1\n")
 
-        # Outils strictement limités à SUBAGENT_TOOLS et historique isolé
+        # Tools strictly limited to SUBAGENT_TOOLS and isolated history
         sub_payload = self.fake.payloads[1]
         self.assertEqual([t["function"]["name"] for t in sub_payload["tools"]], list(cli.SUBAGENT_TOOLS))
         self.assertNotIn("SECRET_HISTORY", json.dumps(sub_payload["messages"]))
@@ -1811,11 +1811,11 @@ class TestSubagent(Base):
         sub_records = [r for r in self.records() if r.get("subagent") is True]
         self.assertEqual(len(sub_records), 5)
         self.assertTrue(all(r["status"] == "blocked" for r in sub_records))
-        # Le tour principal reçoit bien la réponse finale du sous-agent
+        # Main turn receives the subagent's final answer
         self.assertEqual(self.fake.payloads[3]["messages"][-1]["content"], "tout refusé")
 
     def test_subagent_step_limit_quota_and_error_reason(self) -> None:
-        # max_steps=1 strict (1 appel modèle seulement) et erreur nommant le motif
+        # Strict max_steps=1 (1 model call only) and error naming the reason
         s1 = self.session(
             calls(("DelegateSubagent", {"task": "boucle", "max_steps": 1})),
             calls(("Read", {"path": "a.py"})),
@@ -1826,7 +1826,7 @@ class TestSubagent(Base):
         sub_result = self.fake.payloads[2]["messages"][-1]["content"]
         self.assertIn("max_steps", sub_result)
 
-        # max_steps=99 est borné à 4 (3 appels outils + forced_final à l'étape 4)
+        # max_steps=99 is clamped to 4 (3 tool calls + forced_final at step 4)
         s_clamp = self.session(
             calls(("DelegateSubagent", {"task": "quatre max", "max_steps": 99})),
             calls(("Read", {"path": "a.py"})),
@@ -1840,7 +1840,7 @@ class TestSubagent(Base):
         self.assertNotIn("tools", self.fake.payloads[4])
         self.assertEqual(self.fake.payloads[5]["messages"][-1]["content"], "forcé")
 
-        # Quota : 2 délégations max par tour
+        # Quota: max 2 delegations per turn
         self.log.unlink()
         s2 = self.session(
             calls(
@@ -1878,7 +1878,7 @@ class TestSubagent(Base):
 
 
 class TestMcpIntegration(Base):
-    """Tests d'intégration de McpCall et --mcp-config dans le CLI."""
+    """Integration tests for McpCall and --mcp-config in the CLI."""
 
     def test_mcp_refused_by_default_and_not_offered(self) -> None:
         for flags in ((), ("--approval-mode", "workspace-write"), ("--approval-mode", "full-access")):
@@ -1905,7 +1905,7 @@ class TestMcpIntegration(Base):
             calls(("McpCall", {"server": "demo", "tool": "ping", "arguments": {"q": "a\x1b[2K\u202e"}})),
             {"content": "refusé"},
         )
-        session = cli.Session(args, self.log, "abc (vérifié)", send=self.fake, mcp=loaded)
+        session = cli.Session(args, self.log, "abc (verified)", send=self.fake, mcp=loaded)
         self.assertIn("McpCall", session.tools())
         prompts: list[str] = []
 
@@ -1929,8 +1929,8 @@ class TestMcpIntegration(Base):
         rec = [r for r in self.records() if r["tool_name"] == "McpCall"][0]
         self.assertEqual((rec["status"], rec["approved"]), ("denied", False))
 
-        # Approbation MCP : mcp_call reçoit --test-timeout
-        approved_session = cli.Session(args, self.log, "abc (vérifié)", send=FakeOllama(
+        # MCP approval: mcp_call receives --test-timeout
+        approved_session = cli.Session(args, self.log, "abc (verified)", send=FakeOllama(
             calls(("McpCall", {"server": "demo", "tool": "ping", "arguments": {"n": 1}})),
             {"content": "ok"},
         ), mcp=loaded)
@@ -1942,14 +1942,14 @@ class TestMcpIntegration(Base):
             self.assertEqual(approved_session.turn("appelle")[0], "final")
         spy.assert_called_once_with(["echo"], "ping", {"n": 1}, self.root, 12.0)
 
-        # Configuration sous la racine refusée par cli.main (exit 2)
+        # Config under root refused by cli.main (exit 2)
         bad_cfg = self.root / "mcp.json"
         bad_cfg.write_text(json.dumps(cfg), encoding="utf-8")
         with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
             cli.main(["--root", str(self.root), "--mcp-config", str(bad_cfg), "--prompt", "q", "--digest", ""])
         self.assertEqual(stop.exception.code, 2)
 
-        # Configuration valide chargée par cli.main
+        # Valid config loaded by cli.main
         with (
             mock.patch("compile.chat", return_value={"content": "ok"}),
             redirect_stdout(io.StringIO()),
@@ -2019,7 +2019,7 @@ class TestMarkdownOutput(Base):
         self.assertEqual(rec["status"], "final")
         self.assertNotIn("\033[1m", json.dumps(rec))
 
-        # main avec --prompt
+        # main with --prompt
         log_dir = self.tmp / "logs-md-tty"
         stdout_prompt = FakeTTY()
         with (

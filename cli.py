@@ -1,10 +1,10 @@
-"""CLI interactif agentique sur Ollama local (stdlib uniquement, prompt_toolkit facultatif).
+"""Interactive agentic CLI on local Ollama (stdlib only, prompt_toolkit optional).
 
-Usage : python3 cli.py [--root DIR] [--approval-mode read-only|workspace-write|full-access]
-                       [--allow-danger] [--yes] [--allow-dotenv] [--allow-test CMD]
-                       [--no-color] [--no-splash] [--prompt "..."]
+Usage: python3 cli.py [--root DIR] [--approval-mode read-only|workspace-write|full-access]
+                      [--allow-danger] [--yes] [--allow-dotenv] [--allow-test CMD]
+                      [--no-color] [--no-splash] [--prompt "..."]
 
-Avec --prompt, codes de sortie d'agent.py (0, 1, 2, 4), plus 130 sur Ctrl+C.
+With --prompt, exit codes from agent.py (0, 1, 2, 4), plus 130 on Ctrl+C.
 """
 
 from __future__ import annotations
@@ -31,9 +31,9 @@ import tools_rw
 import ui_term
 
 MODES = ("read-only", "workspace-write", "full-access")
-DEFAULT_MAX_STEPS = 8  # chercher, lire, modifier, tester, répondre ne tient pas dans les 5 d'agent.py
+DEFAULT_MAX_STEPS = 8  # search, read, edit, test, answer does not fit in agent.py's 5
 TEST_TIMEOUT_S = 60
-RUN_TEST_MAX_CHARS = 900_000  # le journal complet doit rester sous tools_ro.MAX_FILE_BYTES
+RUN_TEST_MAX_CHARS = 900_000  # full log must stay under tools_ro.MAX_FILE_BYTES
 MAX_TASK_CHARS = 2000
 MAX_DELEGATIONS = 2
 SUBAGENT_TOOLS = ("Read", "Grep", "Glob", "Outline", "GitInspect")
@@ -135,17 +135,17 @@ L'utilisateur peut refuser un appel : n'insiste pas, explique ce que tu aurais f
 
 HELP = (
     f"{ui_term.banner(list(ui_term.COMMANDS))}\n"
-    "Ctrl+C annule le tour en cours. Menu / : ↑/↓, Tab, Entrée, Échap."
+    "Ctrl+C cancels the current turn. Menu /: ↑/↓, Tab, Enter, Esc."
 )
 
 
 def is_chat(prompt: str) -> bool:
-    """Vrai si tout le message est une suite d'expressions de salutation/politesse ou uniquement des « ? »."""
+    """True if the whole message is greeting/politeness phrases or only '?'."""
     return bool(_CHAT_RE.fullmatch(compiler._fold(prompt)))
 
 
 def fast_facts(prompt: str) -> str | None:
-    """Retourne « Clock » ou « EnvInfo » pour une question courte sur l'heure/date ou l'environnement."""
+    """Return 'Clock' or 'EnvInfo' for a short time/date or environment question."""
     folded = compiler._fold(prompt)
     if _CLOCK_RE.fullmatch(folded):
         return "Clock"
@@ -155,16 +155,16 @@ def fast_facts(prompt: str) -> str | None:
 
 
 def _mask_args(args: Any) -> Any:
-    """Remplace les arguments par « [masqué] » s'ils ressemblent à un secret."""
+    """Replace args with '[masked]' if they look like a secret."""
     try:
         text = json.dumps(args, ensure_ascii=False)
     except TypeError:
         text = str(args)
-    return "[masqué]" if tools_rw.looks_secret(text) else args
+    return "[masked]" if tools_rw.looks_secret(text) else args
 
 
 def _split_agent_prefix(text: str) -> tuple[str | None, str]:
-    """Retourne (commande, demande) pour /run ou /agent, sinon (None, texte)."""
+    """Return (command, request) for /run or /agent, otherwise (None, text)."""
     parts = text.strip().split(None, 1)
     if parts and parts[0] in AGENT_PREFIXES:
         return parts[0], parts[1].strip() if len(parts) > 1 else ""
@@ -172,7 +172,7 @@ def _split_agent_prefix(text: str) -> tuple[str | None, str]:
 
 
 def safe(text: str) -> str:
-    """Neutralise les séquences de terminal : un diff à approuver ne doit rien pouvoir masquer."""
+    """Neutralize terminal sequences: a diff to approve must not hide anything."""
     return "".join(c if c.isprintable() or c in "\n\t" else repr(c)[1:-1] for c in text)
 
 
@@ -184,9 +184,9 @@ def note(text: str, style: str | None = None) -> None:
 
 
 def ask_user(question: str) -> bool:
-    """[y/N] : tout sauf un oui explicite vaut non."""
+    """[y/N]: anything other than an explicit yes counts as no."""
     with suppress(OSError, ValueError, termios.error):
-        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # une frappe anticipée ne doit rien approuver
+        termios.tcflush(sys.stdin, termios.TCIFLUSH)  # typed-ahead input must not approve anything
     print(f"{question} [y/N] ", end="", file=sys.stderr, flush=True)
     try:
         return input().strip().lower() in ("y", "yes", "o", "oui")
@@ -217,7 +217,7 @@ class Session:
         self._delegations = 0
         self.allowlist = tools_rw.DEFAULT_ALLOWLIST + [shlex.split(c) for c in args.allow_test]
         self.num_ctx = max(args.num_ctx, agent.MIN_NUM_CTX)
-        self.history: list[dict] = []  # demandes et réponses seulement : les sorties d'outils satureraient num_ctx
+        self.history: list[dict] = []  # requests and replies only: tool outputs would saturate num_ctx
         self.undo_stack: list[list[tools_rw.Change]] = []
         self.turns = 0
 
@@ -241,7 +241,7 @@ class Session:
         return not candidate.is_symlink() and str(candidate.resolve()) == path
 
     def _targets_archive(self, name: str, args: Any) -> bool:
-        """Vrai si Read/Grep/Glob/Outline vise bench/ ou logs/ à la racine (hors journaux compressés de session)."""
+        """True if Read/Grep/Glob/Outline targets bench/ or logs/ at root (excluding session compressed logs)."""
         if name not in tools_ro.TOOLS or not isinstance(args, dict):
             return False
         path = args.get("path")
@@ -269,7 +269,7 @@ class Session:
         return tools_ro.env_info(self.root, **extra)
 
     def pre_tool(self, name: str, args: Any, allowed: Iterable[str]) -> None:
-        """Vérifie les droits, le format d'arguments et la sûreté de tout argument `path`."""
+        """Check permissions, argument format, and safety of any `path` argument."""
         allowed_list = list(allowed)
         if name == "McpCall" and not self.mcp:
             raise tools_ro.ToolDenied("McpCall désactivé : aucune configuration MCP fournie.")
@@ -293,7 +293,7 @@ class Session:
         started: float,
         **log_extra: Any,
     ) -> dict[str, Any]:
-        """Compresse la sortie (sauf Read), marque les archives et écrit la trace JSONL sans sortie."""
+        """Compress output (except Read), tag archives, and write the JSONL trace without output."""
         output = result["output"]
         if name != "Read":
             safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:40] or "tool"
@@ -309,9 +309,9 @@ class Session:
         if name == "RunTest" and updated["approved"]:
             note(output)
         status = updated["status"]
-        failed = output if status in ("blocked", "error") else None  # jamais la sortie d'un test
+        failed = output if status in ("blocked", "error") else None  # never test output
         if failed and status == "error" and name in ("McpCall", "DelegateSubagent"):
-            failed = f"échec de {name} (détail non journalisé)"  # texte externe : c'est une sortie
+            failed = f"{name} failed (details not logged)"  # external text: it is output
         self.log(step, status, started, output, name, args, failed,
                  updated["approved"], updated["exit_code"], **log_extra)
         return updated
@@ -345,7 +345,7 @@ class Session:
             result["output"] = f"Sous-agent arrêté ({sub_reason})" + (f" : {sub_answer}" if sub_answer else ".")
 
     def call(self, name: str, args: Any, allowed: Iterable[str] | None = None) -> dict:
-        """Exécute un appel d'outil ; retourne status, output, approved, exit_code, not_found."""
+        """Execute a tool call; return status, output, approved, exit_code, not_found."""
         allowed_list = self.tools() if allowed is None else list(allowed)
         result: dict[str, Any] = {
             "status": "ok", "output": "", "approved": None, "exit_code": None, "not_found": False,
@@ -357,18 +357,18 @@ class Session:
             if name == "ApplyPatch":
                 changes = tools_rw.plan_patch(self.root, args, self.args.allow_dotenv, self.log_path.parent)
                 note(tools_rw.preview(self.root, changes))
-                result["approved"] = self.approve("Appliquer ce patch ?")
+                result["approved"] = self.approve("Apply this patch?")
                 if result["approved"]:
-                    self.undo_stack.append(changes)  # avant d'écrire : /undo couvre une écriture interrompue
+                    self.undo_stack.append(changes)  # before writing: /undo covers an interrupted write
                     try:
                         result["output"] = tools_rw.apply_changes(self.root, changes, self.num_ctx)
                     except tools_ro.ToolError:
-                        if not tools_rw.touched(changes):  # rien d'écrit : ne pas bloquer /undo
+                        if not tools_rw.touched(changes):  # nothing written: do not block /undo
                             self.undo_stack.pop()
                         raise
             elif name == "RunTest":
                 argv = tools_rw.plan_test(self.root, args, self.allowlist)
-                result["approved"] = self.approve(f"Lancer « {safe(shlex.join(argv))} » dans {self.root} ?")
+                result["approved"] = self.approve(f'Run "{safe(shlex.join(argv))}" in {self.root}?')
                 if result["approved"]:
                     code, result["output"] = tools_rw.run_test(
                         self.root, argv, self.args.test_timeout, RUN_TEST_MAX_CHARS
@@ -380,7 +380,7 @@ class Session:
                 server, tool, arguments = tools_rw.plan_mcp(self.mcp, args)
                 shown_args = safe(json.dumps(arguments, ensure_ascii=False))
                 result["approved"] = self.approve(
-                    f"Appeler MCP « {safe(server)} » / « {safe(tool)} » avec {shown_args} ?"
+                    f'Call MCP "{safe(server)}" / "{safe(tool)}" with {shown_args}?'
                 )
                 if result["approved"]:
                     result["output"] = tools_rw.mcp_call(
@@ -409,8 +409,8 @@ class Session:
                         raise tools_ro.ToolError("Arguments invalides : seul « text » (chaîne) est attendu.")
                     if tools_rw.looks_secret(args["text"]) or tools_rw.looks_secret(" ".join(args["text"].split())):
                         raise tools_ro.ToolError("Refusé : text ressemble à un secret.")
-                    notes = "\n".join([*self.state.unsaved, args["text"]])  # celles de read-only partent avec
-                    question = f"Enregistrer dans .ai-local/memory.md ?\n{safe(notes)}\n"
+                    notes = "\n".join([*self.state.unsaved, args["text"]])  # read-only ones go along with it
+                    question = f"Save to .ai-local/memory.md?\n{safe(notes)}\n"
                     result["approved"] = self.approve(question)
                     if result["approved"]:
                         result["output"] = self.state.append(args, persist=True)
@@ -457,7 +457,7 @@ class Session:
             return None
 
     def _chat(self, prompt: str, *, facts: str | None = None) -> tuple[str, str]:
-        """Un seul appel sans outils pour un message conversationnel ou une question d'état factuel."""
+        """Single toolless call for a conversational message or factual status question."""
         send = self.send or compiler.chat
         system = CHAT_SYSTEM if facts is None else (
             f"{CHAT_SYSTEM}\n"
@@ -476,7 +476,7 @@ class Session:
         return ("final", answer) if answer else ("empty_answer", "")
 
     def turn(self, prompt: str, *, force_agent: bool = False) -> tuple[str, str]:
-        """Un tour de conversation ; retourne (motif d'arrêt, réponse ou erreur)."""
+        """One conversation turn; return (stop reason, answer or error)."""
         self.turns += 1
         self._delegations = 0
         patched = len(self.undo_stack)
@@ -539,14 +539,14 @@ class Session:
             payload = self._payload(messages, think=not self.args.no_think, tools=tools)
             started = time.monotonic()
             try:
-                with ui_term.Thinking(sys.stderr, f"réflexion… étape {step}/{limit}", enabled=not self.args.no_splash):
+                with ui_term.Thinking(sys.stderr, f"thinking… step {step}/{limit}", enabled=not self.args.no_splash):
                     message = send(payload)
             except compiler.CompileError as exc:
                 self.log(step, "model_error", started, error=str(exc), **log_extra)
                 return "model_error", str(exc)
 
             calls = (message.get("tool_calls") or [])[: agent.MAX_CALLS_PER_STEP]
-            if forced or not calls:  # au dernier tour, un appel d'outil spontané est ignoré
+            if forced or not calls:  # on the last turn, a spontaneous tool call is ignored
                 answer = (message.get("content") or "").strip()
                 if answer:
                     return ("forced_final" if forced else "final"), answer
@@ -558,7 +558,7 @@ class Session:
                 name = str(function.get("name"))[:100]
                 args = function.get("arguments") or {}
                 masked = _mask_args(args)
-                shown = masked if masked == "[masqué]" else json.dumps(masked, ensure_ascii=False)[:160]
+                shown = masked if masked == "[masked]" else json.dumps(masked, ensure_ascii=False)[:160]
                 note(f"[{prefix}{step}] {name} {shown}", "dim")
                 started = time.monotonic()
                 result = self.call(name, args, allowed_tools)
@@ -566,7 +566,7 @@ class Session:
                 status, output = result["status"], result["output"]
                 if status != "ok":
                     style = "warning" if status == "denied" else "error"
-                    note(f"    {status} : {output.splitlines()[0][:200] if output else ''}", style)
+                    note(f"    {status}: {output.splitlines()[0][:200] if output else ''}", style)
                 messages.append({"role": "tool", "tool_name": name, "content": output})
 
                 if name == "Read":
@@ -590,12 +590,12 @@ class Session:
     def _reply(self, prompt: str, force_agent: bool = False) -> None:
         reason, answer = self.turn(prompt, force_agent=force_agent)
         if reason == "model_error" and self.history:
-            print("Si le contexte est saturé : /clear.")
+            print("If context is full: /clear.")
         elif EXIT_CODES[reason] == 0:
             print(ui_term.render_markdown(safe(answer), color=ui_term.use_color(sys.stdout)))
 
     def command(self, line: str) -> bool:
-        """Commande slash ; False pour quitter."""
+        """Slash command; False to quit."""
         parts = line.split(None, 1)
         name = parts[0] if parts else ""
         value = parts[1] if len(parts) > 1 else ""
@@ -606,53 +606,53 @@ class Session:
         elif name in AGENT_PREFIXES:
             prompt = value.strip()
             if not prompt:
-                print(f"Usage : {name} <demande>")
+                print(f"Usage: {name} <request>")
             else:
                 self._reply(prompt, force_agent=True)
         elif name == "/mode":
             mode = value.strip()
             if mode in MODES[:2]:
                 self.mode = mode
-                print(f"Mode : {ui_term.paint(self.mode, self.mode, sys.stdout)}")
+                print(f"Mode: {ui_term.paint(self.mode, self.mode, sys.stdout)}")
             else:
                 shown = ui_term.paint(self.mode, self.mode, sys.stdout)
-                print(f"Usage : /mode <read-only|workspace-write> (actuel : {shown})")
+                print(f"Usage: /mode <read-only|workspace-write> (current: {shown})")
         elif name == "/status":
             mode = ui_term.paint(self.mode, self.mode, sys.stdout)
             digest_line = f"digest  : {safe(self.digest_status)}"
-            if self.digest_status.endswith("(vérifié)"):
+            if self.digest_status.endswith("(verified)"):
                 digest_line = ui_term.paint(digest_line, "ok", sys.stdout)
-            elif self.digest_status not in ("vérification désactivée", "vérification en cours"):
+            elif self.digest_status not in ("verification disabled", "verification in progress"):
                 digest_line = ui_term.paint(digest_line, "warning", sys.stdout)
             print(f"mode    : {mode}{' (--yes)' if self.args.yes else ''}\n"
-                  f"racine  : {self.root}\n"
-                  f"modèle  : {compiler.MODEL}\n"
+                  f"root    : {self.root}\n"
+                  f"model   : {compiler.MODEL}\n"
                   f"{digest_line}\n"
                   f"num_ctx : {self.num_ctx}\n"
-                  f"journal : {self.log_path}")
+                  f"log     : {self.log_path}")
         elif name == "/diff":
             status = tools_rw.git(self.root, "status", "--short", "--", ".")
             if status is None:
-                print("La racine n'est pas dans un dépôt git.")
+                print("Root is not inside a git repository.")
             else:
                 stat = tools_rw.git(self.root, "diff", "--no-ext-diff", "--no-textconv", "--stat", "--", ".")
-                print(safe(status + (stat or "")).rstrip() or "Aucun changement.")
+                print(safe(status + (stat or "")).rstrip() or "No changes.")
         elif name == "/undo":
             self.undo()
         elif name == "/clear":
             self.history.clear()
-            print("Conversation oubliée.")
+            print("Conversation cleared.")
         else:
             matches = ui_term.suggest(name)
             if matches:
                 print(ui_term.banner(matches))
             else:
-                print(f"Commande inconnue : {safe(name)} (/help)")
+                print(f"Unknown command: {safe(name)} (/help)")
         return True
 
     def undo(self) -> None:
         if not self.undo_stack:
-            print("Rien à annuler dans cette session.")
+            print("Nothing to undo in this session.")
             return
         started = time.monotonic()
         changes = self.undo_stack[-1]
@@ -666,11 +666,11 @@ class Session:
         self.undo_stack.pop()
         self.log(0, "ok", started, tool_name="undo", args=files, approved=True)
         self.history.append({"role": "user", "content": f"[j'ai annulé ton patch sur : {files}]"})
-        print(safe(f"Annulé : {files}"))
+        print(safe(f"Undone: {files}"))
 
     def repl(self) -> None:
         mode = ui_term.paint(self.mode, self.mode, sys.stdout)
-        print(f"ai-local CLI, mode {mode}, racine {self.root}. /help pour l'aide.")
+        print(f"ai-local CLI, mode {mode}, root {self.root}. /help for help.")
         while True:
             if warning := self.pending_warning:
                 self.pending_warning = None
@@ -690,36 +690,36 @@ class Session:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="CLI agentique local (lecture seule par défaut).")
-    parser.add_argument("--root", type=Path, default=Path("."), help="répertoire de travail (défaut : %(default)s)")
-    parser.add_argument("--approval-mode", choices=MODES, default="read-only", help="défaut : %(default)s")
-    parser.add_argument("--allow-danger", action="store_true", help="requis pour --approval-mode full-access")
-    parser.add_argument("--yes", action="store_true", help="en workspace-write, ne pas demander de confirmation")
-    parser.add_argument("--allow-dotenv", action="store_true", help="autoriser l'écriture des fichiers .env*")
+    parser = argparse.ArgumentParser(description="Local agentic CLI (read-only by default).")
+    parser.add_argument("--root", type=Path, default=Path("."), help="working directory (default: %(default)s)")
+    parser.add_argument("--approval-mode", choices=MODES, default="read-only", help="default: %(default)s")
+    parser.add_argument("--allow-danger", action="store_true", help="required for --approval-mode full-access")
+    parser.add_argument("--yes", action="store_true", help="do not ask for confirmation in workspace-write")
+    parser.add_argument("--allow-dotenv", action="store_true", help="allow writing .env* files")
     parser.add_argument(
         "--allow-test", action="append", default=[], metavar="CMD",
-        help="commande de test autorisée en plus de « python3 -m unittest » (répétable)",
+        help='test command allowed in addition to "python3 -m unittest" (repeatable)',
     )
-    parser.add_argument("--test-timeout", type=float, default=TEST_TIMEOUT_S, help="secondes (défaut : %(default)s)")
-    parser.add_argument("--prompt", help="un seul tour, sans REPL")
+    parser.add_argument("--test-timeout", type=float, default=TEST_TIMEOUT_S, help="seconds (default: %(default)s)")
+    parser.add_argument("--prompt", help="single turn, no REPL")
     parser.add_argument(
         "--max-steps", type=int, default=DEFAULT_MAX_STEPS,
-        help=f"tours de modèle par demande (défaut : %(default)s, plafond : {agent.HARD_MAX_STEPS})",
+        help=f"model turns per request (default: %(default)s, cap: {agent.HARD_MAX_STEPS})",
     )
     parser.add_argument(
         "--num-ctx", type=int, default=compiler.DEFAULT_CTX_CAP,
-        help=f"défaut : %(default)s, plancher : {agent.MIN_NUM_CTX}",
+        help=f"default: %(default)s, floor: {agent.MIN_NUM_CTX}",
     )
     think_group = parser.add_mutually_exclusive_group()
-    think_group.add_argument("--think", action="store_true", help="raisonnement même en chat")
-    think_group.add_argument("--no-think", action="store_true", help="sans raisonnement (plus rapide)")
+    think_group.add_argument("--think", action="store_true", help="reasoning even in chat")
+    think_group.add_argument("--no-think", action="store_true", help="no reasoning (faster)")
     parser.add_argument(
-        "--digest", default=compiler.PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
+        "--digest", default=compiler.PINNED_DIGEST, help="expected model digest; empty string to disable"
     )
-    parser.add_argument("--no-color", action="store_true", help="sans couleurs (comme NO_COLOR)")
-    parser.add_argument("--no-splash", action="store_true", help="sans logo ni animations (démarrage et réflexion)")
-    parser.add_argument("--mcp-config", type=Path, default=None, metavar="FILE", help="configuration MCP hors racine")
-    parser.add_argument("--log-dir", type=Path, default=agent.LOG_DIR, help="défaut : %(default)s")
+    parser.add_argument("--no-color", action="store_true", help="no colors (same as NO_COLOR)")
+    parser.add_argument("--no-splash", action="store_true", help="no logo or animations (startup and thinking)")
+    parser.add_argument("--mcp-config", type=Path, default=None, metavar="FILE", help="MCP configuration outside root")
+    parser.add_argument("--log-dir", type=Path, default=agent.LOG_DIR, help="default: %(default)s")
     return parser
 
 
@@ -729,19 +729,19 @@ def main(argv: list[str] | None = None) -> int:
     if args.no_color:
         os.environ["NO_COLOR"] = "1"
     if args.approval_mode == "full-access" and not args.allow_danger:
-        parser.error("full-access exige --allow-danger")
+        parser.error("full-access requires --allow-danger")
     if not args.root.is_dir():
-        parser.error(f"--root n'est pas un répertoire : {args.root}")
+        parser.error(f"--root is not a directory: {args.root}")
     if args.max_steps < 1:
-        parser.error("--max-steps doit être >= 1")
+        parser.error("--max-steps must be >= 1")
     prefix, prompt = _split_agent_prefix(args.prompt) if args.prompt is not None else (None, "")
     if prefix and not prompt:
-        parser.error(f"Usage : {prefix} <demande>")
+        parser.error(f"Usage: {prefix} <request>")
     try:
         if not all(shlex.split(command) for command in args.allow_test):
-            parser.error("--allow-test ne peut pas être vide")
+            parser.error("--allow-test cannot be empty")
     except ValueError as exc:
-        parser.error(f"--allow-test illisible : {exc}")
+        parser.error(f"unreadable --allow-test: {exc}")
     mcp: dict[str, dict] = {}
     if args.mcp_config is not None:
         try:
@@ -769,10 +769,10 @@ def main(argv: list[str] | None = None) -> int:
         and sys.stderr.isatty()
     )
     if use_splash:
-        session = Session(args, log_path, "vérification en cours", mcp=mcp)
+        session = Session(args, log_path, "verification in progress", mcp=mcp)
 
         def on_done(warning: str | None) -> None:
-            session.digest_status = warning or f"{args.digest} (vérifié)"
+            session.digest_status = warning or f"{args.digest} (verified)"
             session.pending_warning = warning
 
         ui_term.splash(lambda: compiler.verify_digest(args.digest), on_done, sys.stderr)
@@ -780,7 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         warning = compiler.verify_digest(args.digest)
         if warning:
             logging.warning(warning)
-        digest_status = warning or (f"{args.digest} (vérifié)" if args.digest else "vérification désactivée")
+        digest_status = warning or (f"{args.digest} (verified)" if args.digest else "verification disabled")
         session = Session(args, log_path, digest_status, mcp=mcp)
 
     if args.prompt is None:
