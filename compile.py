@@ -247,7 +247,7 @@ def compile_brief(
         brief = _parse_content(send(_payload(messages, wire, num_ctx, use_tool=False)))
         errors = check_brief(brief, schema, allowed, num_ctx)
         if errors:
-            raise CompileError("Brief toujours invalide après réparation : " + " ; ".join(errors))
+            raise CompileError("Brief still invalid after repair: " + "; ".join(errors))
 
     trace = {"mode": mode, "repaired": repaired, "num_ctx": num_ctx, "tool_error": tool_error}
     trace["warnings"] = lint_brief(prompt, brief)

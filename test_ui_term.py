@@ -298,7 +298,7 @@ class TestReadLineFallback(unittest.TestCase):
         self.assertEqual(stdout.getvalue(), "")
 
 
-@unittest.skipUnless(_HAS_PTK, "prompt_toolkit non installé")
+@unittest.skipUnless(_HAS_PTK, "prompt_toolkit not installed")
 class TestReadLinePromptToolkit(unittest.TestCase):
     def setUp(self) -> None:
         self._old_history = ui_term._history

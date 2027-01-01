@@ -1,7 +1,7 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Frontmatter de skill",
-  "description": "Schéma strict du frontmatter d'un fichier de skill Markdown.",
+  "description": "Strict schema for the frontmatter of a Markdown skill file.",
   "type": "object",
   "additionalProperties": false,
   "required": [
@@ -19,12 +19,12 @@
     },
     "version": {
       "type": "string",
-      "description": "Version sémantique MAJOR.MINOR.PATCH.",
+      "description": "Semantic version MAJOR.MINOR.PATCH.",
       "pattern": "^(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)\\.(?:0|[1-9][0-9]*)$"
     },
     "allowed_tools": {
       "type": "array",
-      "description": "Liste blanche des outils autorisés (lecture seule uniquement).",
+      "description": "Allowlist of permitted tools (read-only only).",
       "uniqueItems": true,
       "items": {
         "type": "string",
@@ -43,7 +43,7 @@
     },
     "output_schema": {
       "type": "object",
-      "description": "Schéma JSON de la sortie structurée attendue."
+      "description": "JSON schema of the expected structured output."
     }
   }
 }

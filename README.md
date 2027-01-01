@@ -2,7 +2,7 @@
 
 Local sub-agent brief compiler, read-only agent and interactive CLI (Ollama, Python standard library). Security: [docs/SECURITY.md](docs/SECURITY.md).
 
-The CLI messages and the model prompts are currently in French; strings quoted below are shown as the program prints them.
+The interface is in English. The model prompts, tool results and tool errors are in French, and the model answers in French.
 
 ## Running the agent
 
@@ -161,7 +161,7 @@ Example `--mcp-config` file (must be **outside** `--root`, explicit names and to
 
 - Between two requests, only the request and the answer are kept (not the tool outputs). If the context fills up (`truncate: false`), use `/clear`.
 - Each turn prints `[cli] {...}` on `stderr`; `needs_verification` is `true` whenever the stop is not a normal final answer (`forced_final`, `max_steps`, error, interruption).
-- `logs/cli-<timestamp>.jsonl`: one line per tool call, `/undo` and end of turn, with `approval_mode`, `tool_name`, `approved`, `exit_code`, `status`. Shortened arguments (replaced with `[masqué]`, "masked", if `looks_secret`) and the `error` field (≤ 200 chars on `blocked`, `error` or `model_error`, never the output of a `RunTest` nor the details of a `McpCall` or `DelegateSubagent` error) are written; successful output is not in the JSONL (only `output_chars`). **However**, the compression files `<log_dir>/<log_name_without_suffix>/<NNN>-<tool>.log` (mode `0600`) contain the full raw outputs.
+- `logs/cli-<timestamp>.jsonl`: one line per tool call, `/undo` and end of turn, with `approval_mode`, `tool_name`, `approved`, `exit_code`, `status`. Shortened arguments (replaced with `[masked]` if `looks_secret`) and the `error` field (≤ 200 chars on `blocked`, `error` or `model_error`, never the output of a `RunTest` nor the details of a `McpCall` or `DelegateSubagent` error) are written; successful output is not in the JSONL (only `output_chars`). **However**, the compression files `<log_dir>/<log_name_without_suffix>/<NNN>-<tool>.log` (mode `0600`) contain the full raw outputs.
 - `--prompt`: `agent.py` exit codes (0, 1, 2, 4), plus 130 on `Ctrl+C`. Without `--yes`, confirmation is read from `stdin`; end of stream = refusal.
 
 ## Orchestration (Claude Code / agy)
