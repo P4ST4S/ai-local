@@ -17,7 +17,7 @@ MAX_FILE_BYTES = 1_000_000
 MAX_MATCHES = 100
 MAX_LINE_CHARS = 200
 TIMEOUT_S = 5.0
-SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", "logs"}  # sauf si visés explicitement
+SKIP_DIRS = {".git", ".venv", "node_modules", "__pycache__", "logs", ".agy-sdd"}  # sauf si visés explicitement
 HINT = "N'invente pas de chemin : appelle Grep sans path pour chercher dans toute la racine."
 
 
@@ -27,6 +27,10 @@ class ToolError(Exception):
 
 class ToolDenied(ToolError):
     """Outil absent de l'allowlist du brief."""
+
+
+class ToolNotFound(ToolError):
+    """Fichier introuvable lors d'une lecture explicite."""
 
 
 def resolve_inside(root: Path, path: str) -> Path:
@@ -58,7 +62,7 @@ def _deadline() -> Iterator[None]:
 
 def _text(path: Path) -> str:
     if not path.exists():
-        raise ToolError(f"Fichier introuvable : {path.name!r}. {HINT}")
+        raise ToolNotFound(f"Fichier introuvable : {path.name!r}.")
     if not path.is_file():
         raise ToolError(f"Pas un fichier régulier : {path.name!r}")
     if path.stat().st_size > MAX_FILE_BYTES:

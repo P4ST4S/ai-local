@@ -439,5 +439,209 @@ class TestTerminalUI(Base):
         self.assertNotIn("\x1b", proc.stderr)
 
 
+class TestChatFastPath(Base):
+    def test_is_chat_whitelist_examples(self) -> None:
+        truthy = (
+            "hello", "Bonjour !", "salut, ça va ?", "ok merci", "?", "???", " ? ",
+            "D’accord", "d'accord", "hi", "hey", "bonsoir", "coucou", "merci beaucoup",
+            "thanks", "thank you", "okay", "super", "parfait", "bye", "au revoir", "hello…",
+        )
+        falsy = (
+            "", "   ", "ok vas-y", "oui", "hello.py", "bonjour, lis cli.py",
+            "merci de corriger le bug", "audit", "okapi", "ok/merci", "!, .",
+        )
+        for text in truthy:
+            with self.subTest(text=text, expected=True):
+                self.assertTrue(cli.is_chat(text))
+        for text in falsy:
+            with self.subTest(text=text, expected=False):
+                self.assertFalse(cli.is_chat(text))
+
+    def test_chat_makes_single_toolless_call_and_ignores_tool_calls(self) -> None:
+        reply = {
+            "content": "Bonjour !",
+            "tool_calls": [{"function": {"name": "Glob", "arguments": {"pattern": "**/*"}}}],
+        }
+        session = self.session(reply, flags=())
+        with redirect_stderr(self.err):
+            self.assertEqual(session.turn("hello"), ("final", "Bonjour !"))
+        self.assertEqual(len(self.fake.payloads), 1)
+        payload = self.fake.payloads[0]
+        self.assertNotIn("tools", payload)
+        self.assertIs(payload["think"], False)
+        self.assertIs(payload["truncate"], False)
+        self.assertEqual(payload["messages"][0], {"role": "system", "content": cli.CHAT_SYSTEM})
+        self.assertEqual(payload["messages"][-1], {"role": "user", "content": "hello"})
+        self.assertNotIn(cli.agent.LAST_TURN, json.dumps(payload))
+        self.assertEqual([r["tool_name"] for r in self.records()], [None])
+        self.assertEqual(self.records()[0]["status"], "final")
+
+    def test_chat_empty_and_model_error_and_history(self) -> None:
+        session = self.session({"content": "Salut !"}, {"content": "De rien !"}, flags=())
+        with redirect_stderr(self.err):
+            self.assertEqual(session.turn("hello"), ("final", "Salut !"))
+            self.assertEqual(session.turn("merci"), ("final", "De rien !"))
+        self.assertEqual(
+            [m["role"] for m in self.fake.payloads[1]["messages"]],
+            ["system", "user", "assistant", "user"],
+        )
+
+        empty_session = self.session({"content": "   "}, flags=())
+        with redirect_stderr(self.err):
+            self.assertEqual(empty_session.turn("hello"), ("empty_answer", ""))
+
+        err_session = self.session(flags=())
+        err_session.send = mock.Mock(side_effect=cli.compiler.CompileError("boom"))
+        with redirect_stderr(self.err):
+            self.assertEqual(err_session.turn("hello"), ("model_error", "boom"))
+        self.assertEqual(
+            [(r["step"], r["status"]) for r in self.records()[-2:]],
+            [(1, "model_error"), (0, "model_error")],
+        )
+
+    def test_think_flag_and_mutual_exclusion(self) -> None:
+        session = self.session({"content": "Bonjour !"}, flags=("--think",))
+        with redirect_stderr(self.err):
+            self.assertEqual(session.turn("hello"), ("final", "Bonjour !"))
+        self.assertIs(self.fake.payloads[0]["think"], True)
+
+        tech = self.session({"content": "ok"}, flags=())
+        with redirect_stderr(self.err):
+            self.assertEqual(tech.turn("lis cli.py"), ("final", "ok"))
+        self.assertIn("tools", self.fake.payloads[0])
+        self.assertIs(self.fake.payloads[0]["think"], True)
+
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            cli.main(["--root", str(self.root), "--think", "--no-think"])
+        self.assertEqual(stop.exception.code, 2)
+
+    def test_run_and_agent_prefixes_in_repl_and_prompt(self) -> None:
+        for prefix in ("/run", "/agent"):
+            with self.subTest(mode="repl", prefix=prefix):
+                session = self.session({"content": "réponse"}, flags=())
+                out = io.StringIO()
+                with (
+                    mock.patch("builtins.input", side_effect=[f"{prefix} hello", prefix, f"{prefix}   ", "/exit"]),
+                    redirect_stdout(out),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    session.repl()
+                self.assertEqual(len(self.fake.payloads), 1)
+                self.assertIn("tools", self.fake.payloads[0])
+                self.assertEqual(self.fake.payloads[0]["messages"][-1], {"role": "user", "content": "hello"})
+                self.assertEqual(session.history[0], {"role": "user", "content": "hello"})
+                self.assertIn("réponse", out.getvalue())
+                self.assertEqual(out.getvalue().count(f"Usage : {prefix} <demande>"), 2)
+
+            with self.subTest(mode="prompt", prefix=prefix):
+                fake = FakeOllama({"content": "ok"})
+                out = io.StringIO()
+                with (
+                    mock.patch("compile.chat", side_effect=fake),
+                    redirect_stdout(out),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    code = cli.main([
+                        "--root", str(self.root), "--prompt", f"{prefix} hello",
+                        "--digest", "", "--log-dir", str(self.tmp / f"logs-{prefix[1:]}"),
+                    ])
+                self.assertEqual((code, out.getvalue()), (0, "ok\n"))
+                self.assertIn("tools", fake.payloads[0])
+                self.assertEqual(fake.payloads[0]["messages"][-1], {"role": "user", "content": "hello"})
+
+            with self.subTest(mode="empty_prompt", prefix=prefix):
+                with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                    cli.main(["--root", str(self.root), "--prompt", prefix, "--digest", ""])
+                self.assertEqual(stop.exception.code, 2)
+
+        session = self.session(flags=())
+        self.assertIn("Commande inconnue : /runner", self.command(session, "/runner x"))
+        self.assertEqual(len(self.fake.payloads), 0)
+
+
+class TestReadGuardrail(Base):
+    def test_two_missing_reads_same_dir_across_steps_force_final(self) -> None:
+        session = self.session(
+            calls(("Read", {"path": "sub/a.py"})),
+            calls(("Read", {"path": "sub/b.py"})),
+            {"content": "synthèse"},
+            flags=("--max-steps", "5"),
+        )
+        self.assertEqual(self.turn(session), ("forced_final", "synthèse"))
+        self.assertEqual(len(self.fake.payloads), 3)
+        self.assertNotIn("tools", self.fake.payloads[2])
+        self.assertEqual(self.fake.payloads[2]["messages"][-1]["content"], cli.agent.LAST_TURN)
+        self.assertNotIn("Grep", self.fake.payloads[1]["messages"][-1]["content"])
+
+    def test_glob_between_missing_reads_does_not_reset(self) -> None:
+        session = self.session(
+            calls(("Read", {"path": "sub/a.py"})),
+            calls(("Glob", {"pattern": "*.py"})),
+            calls(("Read", {"path": "sub/b.py"})),
+            {"content": "synthèse"},
+            flags=("--max-steps", "6"),
+        )
+        self.assertEqual(self.turn(session), ("forced_final", "synthèse"))
+        self.assertNotIn("tools", self.fake.payloads[3])
+
+    def test_two_missing_reads_in_same_message_finish_calls_then_force_final(self) -> None:
+        session = self.session(
+            calls(("Read", {"path": "sub/a.py"}), ("Read", {"path": "sub/b.py"}), ("Read", {"path": "a.py"})),
+            {"content": "synthèse"},
+            flags=("--max-steps", "5"),
+        )
+        self.assertEqual(self.turn(session), ("forced_final", "synthèse"))
+        tool_msgs = [m for m in self.fake.payloads[1]["messages"] if m.get("role") == "tool"]
+        self.assertEqual(len(tool_msgs), 3)
+        self.assertNotIn("tools", self.fake.payloads[1])
+
+    def test_identical_missing_reads_force_final_instead_of_repeated_error(self) -> None:
+        for replies in (
+            (calls(("Read", {"path": "sub/a.py"})), calls(("Read", {"path": "sub/a.py"})), {"content": "synthèse"}),
+            (calls(("Read", {"path": "sub/a.py"}), ("Read", {"path": "sub/a.py"})), {"content": "synthèse"}),
+        ):
+            with self.subTest(steps=len(replies)):
+                session = self.session(*replies, flags=("--max-steps", "5"))
+                self.assertEqual(self.turn(session), ("forced_final", "synthèse"))
+                self.assertNotIn("tools", self.fake.payloads[-1])
+
+    def test_different_dirs_and_successful_read_reset_counter(self) -> None:
+        session = self.session(
+            calls(("Read", {"path": "d1/a.py"})),
+            calls(("Read", {"path": "d2/b.py"})),
+            calls(("Read", {"path": "a.py"})),
+            calls(("Read", {"path": "d2/c.py"})),
+            {"content": "ok"},
+            flags=("--max-steps", "6"),
+        )
+        self.assertEqual(self.turn(session), ("final", "ok"))
+        for payload in self.fake.payloads:
+            self.assertIn("tools", payload)
+
+    def test_max_steps_reached_makes_no_extra_call(self) -> None:
+        session = self.session(
+            calls(("Read", {"path": "sub/a.py"}), ("Read", {"path": "sub/b.py"})),
+            {"content": "ne doit pas être appelé"},
+            flags=("--max-steps", "1"),
+        )
+        self.assertEqual(self.turn(session), ("max_steps", ""))
+        self.assertEqual(len(self.fake.payloads), 1)
+
+    def test_other_repeated_error_does_not_cancel_forced_synthesis(self) -> None:
+        bad = ("Grep", {"pattern": "x", "path": "absent"})
+        session = self.session(
+            calls(("Read", {"path": "sub/a.py"}), ("Read", {"path": "sub/b.py"}), bad, bad),
+            {"content": "synthèse"},
+        )
+        self.assertEqual(self.turn(session), ("forced_final", "synthèse"))
+
+    def test_repeated_error_unchanged_for_other_errors(self) -> None:
+        (self.root / "dir").mkdir()
+        bad = calls(("Read", {"path": "dir"}))
+        session = self.session(bad, bad, {"content": "jamais"}, flags=("--max-steps", "5"))
+        self.assertEqual(self.turn(session), ("repeated_error", ""))
+        self.assertEqual(len(self.fake.payloads), 2)
+
+
 if __name__ == "__main__":
     unittest.main()

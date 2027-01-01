@@ -87,6 +87,31 @@ class TestTools(Sandbox):
         with mock.patch.object(tools_ro, "TIMEOUT_S", 0.2), self.assertRaisesRegex(tools_ro.ToolError, "Interrompu"):
             self.run_tool("Grep", {"pattern": "(a+)+$", "path": "b.txt"})
 
+    def test_skip_dirs_exclude_workflow_and_metadata_with_explicit_override(self) -> None:
+        for d in (".agy-sdd", ".git", "logs", "__pycache__"):
+            (self.root / d).mkdir(exist_ok=True)
+            (self.root / d / "note.txt").write_text("marqueur_skip\n", encoding="utf-8")
+        listed = self.run_tool("Glob", {"pattern": "**/*"})
+        found = self.run_tool("Grep", {"pattern": "marqueur_skip"})
+        for d in (".agy-sdd", ".git", "logs", "__pycache__"):
+            self.assertNotIn(d, listed)
+            self.assertNotIn(d, found)
+        self.assertEqual(self.run_tool("Glob", {"pattern": "**/*", "path": ".agy-sdd"}), ".agy-sdd/note.txt")
+        self.assertEqual(self.run_tool("Glob", {"pattern": ".agy-sdd/**/*"}), ".agy-sdd/note.txt")
+        self.assertEqual(
+            self.run_tool("Grep", {"pattern": "marqueur_skip", "path": ".agy-sdd"}),
+            ".agy-sdd/note.txt:1: marqueur_skip",
+        )
+        self.assertEqual(self.run_tool("Read", {"path": ".agy-sdd/note.txt"}), "1: marqueur_skip")
+
+    def test_read_not_found_is_concise_without_hint(self) -> None:
+        with self.assertRaises(tools_ro.ToolNotFound) as ctx:
+            self.run_tool("Read", {"path": "src/absent.py"})
+        self.assertEqual(str(ctx.exception), "Fichier introuvable : 'absent.py'.")
+        self.assertNotIn("Grep", str(ctx.exception))
+        with self.assertRaisesRegex(tools_ro.ToolError, "Grep"):
+            self.run_tool("Grep", {"pattern": "x", "path": "dossier_absent"})
+
 
 class TestLoop(Sandbox):
     def run_agent(self, fake: FakeOllama, allowed: list[str] = ALL, **kwargs: object) -> tuple[str, str]:

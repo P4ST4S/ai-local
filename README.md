@@ -69,9 +69,16 @@ python3 cli.py --prompt "où est lu le digest ?"             # un seul tour, pou
 | `workspace-write` | + `ApplyPatch`, `RunTest` | `[y/N]` à chaque appel, sauf `--yes` |
 | `full-access` (exige `--allow-danger`) | les mêmes | aucune ; les bornes ci-dessous restent actives |
 
-Commandes : `/help`, `/mode <read-only|workspace-write>`, `/status`, `/diff`, `/undo`, `/clear`, `/exit`. `Ctrl+C` annule le tour en cours sans fermer la session.
+Commandes : `/help`, `/run <demande>`, `/agent <demande>`, `/mode <read-only|workspace-write>`, `/status`, `/diff`, `/undo`, `/clear`, `/exit`. `Ctrl+C` annule le tour en cours sans fermer la session.
 
-Autres flags : `--allow-dotenv`, `--allow-test CMD` (répétable), `--test-timeout` (60 s), `--max-steps` (8, plafond 10), `--num-ctx` (16384, plancher 8192), `--no-think`, `--digest`, `--no-color`, `--no-splash`, `--log-dir`.
+Autres flags : `--allow-dotenv`, `--allow-test CMD` (répétable), `--test-timeout` (60 s), `--max-steps` (8, plafond 10), `--num-ctx` (16384, plancher 8192), `--think` / `--no-think` (mutuellement exclusifs), `--digest`, `--no-color`, `--no-splash`, `--log-dir`.
+
+### Routage conversationnel et garde-fous
+
+- **Fast-path chat** : un message entièrement composé de salutations ou formules courtes (`hello`, `bonjour`, `merci`, `ok`, `d'accord`, `?`...) part en un seul appel sans `tools` et avec `think: false` (tout appel d'outil spontané est ignoré). `--think` réactive le raisonnement en chat ; hors chat, `think` reste `true` sauf `--no-think`.
+- **`/run <demande>` et `/agent <demande>`** : synonymes qui forcent la boucle agentique complète même pour une salutation ; le préfixe est retiré avant l'envoi et dans l'historique (REPL et `--prompt`).
+- **Exclusion de `.agy-sdd`** : ignoré par défaut par `Glob` et `Grep` (comme `.git`, `logs`, `__pycache__`), sauf ciblage explicite par `path` ou motif ; `Read` explicite reste possible.
+- **Garde-fou `Read`** : deux `Read` consécutifs introuvables dans le même dossier résolu (même identiques, ou séparés par un `Grep`/`Glob`) forcent l'étape suivante en synthèse sans outils (`forced_final`), sauf si `--max-steps` est déjà atteint.
 
 ### Terminal
 

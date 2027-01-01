@@ -12,6 +12,8 @@ PROMPT = "cli> "
 RESET = "\033[0m"
 COMMANDS: dict[str, tuple[str, str]] = {
     "/help": ("", "cette aide"),
+    "/run": ("<demande>", "force la boucle agentique"),
+    "/agent": ("<demande>", "synonyme de /run"),
     "/mode": ("<read-only|workspace-write>", "change le mode d'approbation"),
     "/status": ("", "mode, modèle, digest, num_ctx, journal"),
     "/diff": ("", "git status et diff --stat"),

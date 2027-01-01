@@ -25,7 +25,7 @@ class TestSuggestionsAndBanner(unittest.TestCase):
     def test_commands_order_and_entries(self) -> None:
         self.assertEqual(
             list(ui_term.COMMANDS),
-            ["/help", "/mode", "/status", "/diff", "/undo", "/clear", "/exit"],
+            ["/help", "/run", "/agent", "/mode", "/status", "/diff", "/undo", "/clear", "/exit"],
         )
         self.assertEqual(ui_term.COMMANDS["/mode"], ("<read-only|workspace-write>", "change le mode d'approbation"))
 
