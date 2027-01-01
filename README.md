@@ -209,3 +209,7 @@ Les tests de `bench/` passent par `discover` : `python3 -m unittest bench.test_b
 ### Drift CLI / serveur Ollama
 
 Observé le 2026-12-31 : CLI `0.40.13`, serveur `0.40.26`. `compile.py` parle au serveur en HTTP, c'est donc sa version qui compte ; les commandes `ollama ...` passent par le CLI plus ancien. Vérifier avec `ollama --version` (un `Warning: client version is ...` signale l'écart).
+
+## Licence
+
+[MIT](LICENSE)
