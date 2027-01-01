@@ -98,17 +98,19 @@ def _has_symlink(root: Path, path: Path) -> bool:
 
 
 @contextmanager
-def _deadline() -> Iterator[None]:
-    """Interrupt a regex or traversal that takes too long.
+def _deadline(seconds: float | None = None, message: str | None = None) -> Iterator[None]:
+    """Interrupt a regex, traversal, or fetch that takes too long.
 
     ponytail: SIGALRM, so Unix and main thread only; use `rg` otherwise.
     """
+    limit = TIMEOUT_S if seconds is None else seconds
+    text = message if message is not None else f"Interrompu après {limit} s (motif ou arborescence trop coûteux)."
 
     def expired(signum: int, frame: Any) -> None:
-        raise ToolError(f"Interrompu après {TIMEOUT_S} s (motif ou arborescence trop coûteux).")
+        raise ToolError(text)
 
     previous = signal.signal(signal.SIGALRM, expired)
-    signal.setitimer(signal.ITIMER_REAL, TIMEOUT_S)
+    signal.setitimer(signal.ITIMER_REAL, limit)
     try:
         yield
     finally:
