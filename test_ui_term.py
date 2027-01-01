@@ -675,6 +675,14 @@ class TestRenderMarkdownTables(unittest.TestCase):
         self.assertEqual(rendered2.splitlines()[1:], ["| a | b |", "| --- | --- |", "| 1 | 2 |"])
         self.assertNotIn("┌", rendered2)
 
+    def test_gfm_table_is_drawn_while_fenced_code_stays_intact(self) -> None:
+        code = 'def f(a: int | None) -> str:\n    return "**x** | `y`"  # _z_\n\n| not | a table |\n|---|---|\n┌─┐'
+        md = f"| a | b |\n|---|---|\n| 1 | 2 |\n\n```python\n{code}\n```"
+        out = ui_term.render_markdown(md, color=True, width=80)
+        table, rest = out.split("\n\n", 1)
+        self.assertEqual(self._strip(table), "┌───┬───┐\n│ a │ b │\n├───┼───┤\n│ 1 │ 2 │\n└───┴───┘")
+        self.assertEqual(rest, f"\033[2m```python\033[22m\n{code}\n\033[2m```\033[22m")
+
     def test_wrap_narrow_and_80_columns_preserves_all_words(self) -> None:
         words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "superlongwordwithoutspaces"]
         long_text = " ".join(words)

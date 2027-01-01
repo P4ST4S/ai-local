@@ -2367,6 +2367,13 @@ class TestWebFetchIntegration(Base):
         err_rec = next(r for r in self.records() if r["tool_name"] == "WebFetch" and r["status"] == "error")
         self.assertEqual(err_rec["error"], "WebFetch failed (details not logged)")
 
+    def test_system_prompts_require_gfm_tables(self) -> None:
+        session = self.session({"content": "ok"}, flags=())
+        self.turn(session)
+        sent = self.fake.payloads[0]["messages"][0]["content"]
+        for prompt in (sent, cli.CHAT_SYSTEM, cli.agent.SYSTEM):
+            self.assertIn(cli.agent.TABLE_RULE, prompt)
+
     def test_system_prompt_default_unchanged_and_allow_net_variants(self) -> None:
         self.assertEqual(
             cli.READ_ONLY_RIGHTS,
