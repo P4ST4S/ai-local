@@ -433,5 +433,136 @@ class TestThinkingEcho(unittest.TestCase):
             self.assertEqual(termios.tcgetattr(stdin), before)
 
 
+class TestRenderMarkdown(unittest.TestCase):
+    def test_color_false_returns_text_verbatim(self) -> None:
+        raw = "# Titre\n**gras** *it* _it2_ `code`\n- item\n```py\n**x**\n```\n"
+        self.assertEqual(ui_term.render_markdown(raw, color=False), raw)
+        self.assertEqual(ui_term.render_markdown("", color=False), "")
+
+    def test_inline_styles_and_no_reset_zero(self) -> None:
+        self.assertEqual(ui_term.render_markdown("**gras**", color=True), "\033[1mgras\033[22m")
+        self.assertEqual(ui_term.render_markdown("*italique*", color=True), "\033[3mitalique\033[23m")
+        self.assertEqual(ui_term.render_markdown("_italique_", color=True), "\033[3mitalique\033[23m")
+        self.assertEqual(ui_term.render_markdown("`code`", color=True), "\033[36mcode\033[39m")
+        combo = ui_term.render_markdown("**gras et *it* et `c`** et _a **b**_", color=True)
+        self.assertNotIn("\033[0m", combo)
+        self.assertEqual(
+            combo,
+            "\033[1mgras et \033[3mit\033[23m et \033[36mc\033[39m\033[22m et \033[3ma \033[1mb\033[22m\033[23m",
+        )
+
+    def test_inline_code_protects_content_and_works_in_bold(self) -> None:
+        self.assertEqual(ui_term.render_markdown("`a*b*c`", color=True), "\033[36ma*b*c\033[39m")
+        self.assertEqual(ui_term.render_markdown("`**x**`", color=True), "\033[36m**x**\033[39m")
+        self.assertEqual(
+            ui_term.render_markdown("**lance `x_y_z` ici**", color=True),
+            "\033[1mlance \033[36mx_y_z\033[39m ici\033[22m",
+        )
+        self.assertEqual(
+            ui_term.render_markdown("**a `**` b**", color=True),
+            "\033[1ma \033[36m**\033[39m b\033[22m",
+        )
+        self.assertEqual(
+            ui_term.render_markdown("`a` **b**", color=True),
+            "\033[36ma\033[39m \033[1mb\033[22m",
+        )
+
+    def test_no_false_positives_and_no_multiline_emphasis(self) -> None:
+        unchanged = (
+            "snake_case_name",
+            "__init__",
+            "2 * 3 * 4",
+            "a*b*c",
+            "foo_bar_baz",
+            "**",
+            "*",
+            "_",
+            "`",
+            "``",
+            "***",
+            "****",
+            "**non fermé",
+            "*non fermé",
+            "_non fermé",
+            "`non fermé",
+            "** espace avant**",
+            "**espace après **",
+            "mot * espace*",
+            "*espace *",
+            "_ espace_",
+            "_espace _",
+            "*a\nb*",
+            "**a\nb**",
+            "_a\nb_",
+        )
+        for text in unchanged:
+            with self.subTest(text=text):
+                self.assertEqual(ui_term.render_markdown(text, color=True), text)
+
+    def test_headings(self) -> None:
+        for level in range(1, 7):
+            with self.subTest(level=level):
+                self.assertEqual(
+                    ui_term.render_markdown(f"{'#' * level} Titre", color=True),
+                    "\033[1mTitre\033[22m",
+                )
+        self.assertEqual(
+            ui_term.render_markdown("## Un **titre** avec `**code**`", color=True),
+            "\033[1mUn titre avec \033[36m**code**\033[39m\033[22m",
+        )
+        self.assertNotIn("\033[22m\033[1m", ui_term.render_markdown("## **A** et **B**", color=True))
+        self.assertEqual(ui_term.render_markdown("## **A** et **B**", color=True), "\033[1mA et B\033[22m")
+        self.assertEqual(ui_term.render_markdown("#hashtag", color=True), "#hashtag")
+        self.assertEqual(ui_term.render_markdown("####### trop", color=True), "####### trop")
+        self.assertEqual(ui_term.render_markdown("  # indenté", color=True), "  # indenté")
+
+    def test_bullets(self) -> None:
+        self.assertEqual(ui_term.render_markdown("- **gras**", color=True), "• \033[1mgras\033[22m")
+        self.assertEqual(ui_term.render_markdown("* `code`", color=True), "• \033[36mcode\033[39m")
+        self.assertEqual(ui_term.render_markdown("  - sous _item_", color=True), "  • sous \033[3mitem\033[23m")
+        self.assertEqual(ui_term.render_markdown("\t* tab", color=True), "\t• tab")
+        self.assertEqual(ui_term.render_markdown("---", color=True), "---")
+        self.assertEqual(ui_term.render_markdown("-x", color=True), "-x")
+
+    def test_fenced_code_blocks_and_unclosed(self) -> None:
+        block = "avant **a**\n  ```python\n**gras**\n# titre\n- puce\n  ```\naprès _b_"
+        self.assertEqual(
+            ui_term.render_markdown(block, color=True),
+            "avant \033[1ma\033[22m\n"
+            "\033[2m  ```python\033[22m\n"
+            "**gras**\n# titre\n- puce\n"
+            "\033[2m  ```\033[22m\n"
+            "après \033[3mb\033[23m",
+        )
+        nested = "````md\n```\n```py\n``` \n````\n*ok*"
+        self.assertEqual(
+            ui_term.render_markdown(nested, color=True),
+            "\033[2m````md\033[22m\n"
+            "```\n```py\n``` \n"
+            "\033[2m````\033[22m\n"
+            "\033[3mok\033[23m",
+        )
+        unclosed = "```py\n**gras**\n- puce\n# titre"
+        rendered = ui_term.render_markdown(unclosed, color=True)
+        self.assertEqual(rendered.splitlines()[1:], ["**gras**", "- puce", "# titre"])
+        self.assertNotIn("\033[1m", rendered)
+        self.assertNotIn("\033[3m", rendered)
+        self.assertEqual(
+            ui_term.render_markdown("```inline```\n**gras**", color=True),
+            "``\033[36minline\033[39m``\n\033[1mgras\033[22m",
+        )
+
+    def test_preserves_lines_trailing_newline_and_is_linear(self) -> None:
+        self.assertEqual(ui_term.render_markdown("", color=True), "")
+        for text in ("a\n", "a\nb\n\n", "# T\n- a\n```\nx\n```\n"):
+            rendered = ui_term.render_markdown(text, color=True)
+            self.assertEqual(rendered.count("\n"), text.count("\n"))
+            self.assertEqual(rendered.endswith("\n"), text.endswith("\n"))
+        for pathological in ("*a " * 5000, "**a " * 5000, "`" * 5001, "a" * 5000 + "```"):
+            started = time.monotonic()
+            ui_term.render_markdown(pathological, color=True)
+            self.assertLess(time.monotonic() - started, 1.0)
+
+
 if __name__ == "__main__":
     unittest.main()

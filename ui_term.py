@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import sys
 import termios
@@ -38,6 +39,18 @@ _SPINNER = ("|", "/", "-", "\\")
 _SPLASH_LABEL = "ai-local : vérification d'Ollama…"
 _FRAME_S = 0.08
 MENU_ROWS = 6
+_BOLD = "\033[1m"
+_NO_BOLD = "\033[22m"
+_DIM = "\033[2m"
+_NO_DIM = "\033[22m"
+_ITALIC = "\033[3m"
+_NO_ITALIC = "\033[23m"
+_CODE = "\033[36m"
+_NO_CODE = "\033[39m"
+_FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})[^`]*$")
+_FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,})$")
+_HEADING_RE = re.compile(r"^#{1,6} (.*)$")
+_BULLET_RE = re.compile(r"^([ \t]*)[-*] (.*)$")
 _history: Any = None
 
 
@@ -101,6 +114,144 @@ def paint(text: str, style: str, stream: Any) -> str:
     if not use_color(stream):
         return text
     return "\n".join(f"{code}{line}{RESET}" if line else "" for line in text.split("\n"))
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _find_closing(text: str, start: int, marker: str) -> int:
+    """Trouve le marqueur fermant valide sur la ligne en sautant le code inline."""
+    n = len(text)
+    mlen = len(marker)
+    no_backtick = False
+    j = start
+    while j <= n - mlen:
+        if text[j] == "`":
+            if not no_backtick:
+                end = text.find("`", j + 1)
+                if end != -1:
+                    j = end + 1
+                    continue
+                no_backtick = True
+            j += 1
+            continue
+        if text.startswith(marker, j) and j > start and not text[j - 1].isspace():
+            if mlen == 2:
+                if text[j - 1] != "*":
+                    return j
+            elif (
+                text[j - 1] != marker
+                and (j + 1 >= n or (text[j + 1] != marker and not _is_word_char(text[j + 1])))
+            ):
+                return j
+        j += 1
+    return -1
+
+
+def _render_inline(text: str, *, in_bold: bool = False) -> str:
+    """Formate une ligne sans retour chariot avec des codes SGR sans reset global."""
+    n = len(text)
+    out: list[str] = []
+    failed: set[str] = set()
+    no_backtick = False
+    i = 0
+    while i < n:
+        ch = text[i]
+        if ch == "`":
+            if not no_backtick:
+                end = text.find("`", i + 1)
+                if end == -1:
+                    no_backtick = True
+                elif end == i + 1:
+                    out.append("``")
+                    i = end + 1
+                    continue
+                else:
+                    out.append(f"{_CODE}{text[i + 1 : end]}{_NO_CODE}")
+                    i = end + 1
+                    continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "*" and i + 1 < n and text[i + 1] == "*":
+            if (
+                "**" not in failed
+                and i + 2 < n
+                and not text[i + 2].isspace()
+                and text[i + 2] != "*"
+            ):
+                close = _find_closing(text, i + 2, "**")
+                if close != -1:
+                    inner = _render_inline(text[i + 2 : close], in_bold=True)
+                    out.append(inner if in_bold else f"{_BOLD}{inner}{_NO_BOLD}")
+                    i = close + 2
+                    continue
+                failed.add("**")
+            # Avance sur toute la suite d'étoiles pour éviter un faux italique interne.
+            end = i + 2
+            while end < n and text[end] == "*":
+                end += 1
+            out.append(text[i:end])
+            i = end
+            continue
+        if ch in ("*", "_"):
+            if (
+                ch not in failed
+                and (i == 0 or (text[i - 1] != ch and not _is_word_char(text[i - 1])))
+                and i + 1 < n
+                and text[i + 1] != ch
+                and not text[i + 1].isspace()
+            ):
+                close = _find_closing(text, i + 1, ch)
+                if close != -1:
+                    inner = _render_inline(text[i + 1 : close], in_bold=in_bold)
+                    out.append(f"{_ITALIC}{inner}{_NO_ITALIC}")
+                    i = close + 1
+                    continue
+                failed.add(ch)
+            end = i + 1
+            while end < n and text[end] == ch:
+                end += 1
+            out.append(text[i:end])
+            i = end
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def render_markdown(text: str, *, color: bool) -> str:
+    """Rend un sous-ensemble sobre de Markdown en séquences ANSI si ``color`` est vrai."""
+    if not color or not text:
+        return text
+    out: list[str] = []
+    fence_len = 0
+    for line in text.split("\n"):
+        if fence_len:
+            close = _FENCE_CLOSE_RE.match(line)
+            if close and len(close.group(1)) >= fence_len:
+                fence_len = 0
+                out.append(f"{_DIM}{line}{_NO_DIM}")
+            else:
+                out.append(line)
+            continue
+        opening = _FENCE_OPEN_RE.match(line)
+        if opening:
+            fence_len = len(opening.group(1))
+            out.append(f"{_DIM}{line}{_NO_DIM}")
+            continue
+        heading = _HEADING_RE.match(line)
+        if heading:
+            content = _render_inline(heading.group(1), in_bold=True)
+            out.append(f"{_BOLD}{content}{_NO_BOLD}" if content else "")
+            continue
+        bullet = _BULLET_RE.match(line)
+        if bullet:
+            out.append(f"{bullet.group(1)}• {_render_inline(bullet.group(2))}")
+            continue
+        out.append(_render_inline(line))
+    return "\n".join(out)
 
 
 def complete(text: str, state: int) -> str | None:

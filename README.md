@@ -136,6 +136,7 @@ Exemple de fichier `--mcp-config` (obligatoirement **hors** de `--root`, noms et
   `TERM=dumb`, hors TTY ou sans `prompt_toolkit`, repli sur `input()` (`Tab` via `readline` et `/` ou commande
   partielle suivi d'`Entrée`, sans rien exécuter).
 - **Couleurs** : désactivées par `NO_COLOR` (même vide), `--no-color`, `TERM=dumb` ou une sortie qui n'est pas un TTY, chaque flux étant évalué séparément (également pour `harness.py`).
+- **Rendu Markdown** : les réponses finales de `cli.py` sur `stdout` (REPL et `--prompt`) sont formatées en ANSI sobre (gras, italique, code inline, titres, puces, blocs clôturés) lorsque la couleur est active ; hors TTY, avec `NO_COLOR`, `--no-color` ou `TERM=dumb`, le texte brut est affiché tel quel (le journal JSONL garde toujours le Markdown brut).
 - **Animation de démarrage** : affichée entre 0,4 et 0,8 s pendant la vérification d'Ollama et du digest. Si la vérification est plus longue, elle continue en arrière-plan et son avertissement s'affiche avant le prompt suivant. `--no-splash` la désactive ; elle n'apparaît jamais avec `--prompt`, un `--digest` vide ou sans TTY (la vérification est alors synchrone).
 - **Animation de réflexion** : affichée sur `stderr` (temps écoulé, étape en mode agent), puis effacée en fin d'appel ;
   désactivée par `--no-splash`, `--no-color`, `NO_COLOR` ou hors TTY.

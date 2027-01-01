@@ -591,7 +591,7 @@ class Session:
         if reason == "model_error" and self.history:
             print("Si le contexte est saturé : /clear.")
         elif EXIT_CODES[reason] == 0:
-            print(safe(answer))
+            print(ui_term.render_markdown(safe(answer), color=ui_term.use_color(sys.stdout)))
 
     def command(self, line: str) -> bool:
         """Commande slash ; False pour quitter."""
@@ -778,7 +778,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     reason, answer = session.turn(prompt, force_agent=prefix is not None)
     if EXIT_CODES[reason] == 0:
-        print(safe(answer))
+        print(ui_term.render_markdown(safe(answer), color=ui_term.use_color(sys.stdout)))
     return EXIT_CODES[reason]
 
 

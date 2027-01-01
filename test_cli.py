@@ -1993,5 +1993,80 @@ class TestHookDetails(Base):
         self.assertIn("1: def f", tools_ro.outline(self.root, 4000))
 
 
+class TestMarkdownOutput(Base):
+    def clean_env(self, **extra: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM")}
+        return {**env, "TERM": "xterm-256color", **extra}
+
+    def test_reply_and_prompt_render_markdown_on_tty_and_keep_raw_jsonl(self) -> None:
+        answer = "# Titre\n**gras** et `code` et \x1b[31mrouge\x1b[0m"
+        expected = "\033[1mTitre\033[22m\n\033[1mgras\033[22m et \033[36mcode\033[39m et \\x1b[31mrouge\\x1b[0m\n"
+
+        # Session._reply
+        session = self.session({"content": answer}, flags=())
+        stdout = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stdout", stdout),
+            redirect_stderr(self.err),
+        ):
+            session._reply("question")
+        self.assertEqual(stdout.getvalue(), expected)
+        self.assertNotIn("\x1b[31m", stdout.getvalue())
+        self.assertNotIn("\x1b[0m", stdout.getvalue())
+        self.assertEqual(session.history[-1]["content"], answer)
+        rec = self.records()[-1]
+        self.assertEqual(rec["status"], "final")
+        self.assertNotIn("\033[1m", json.dumps(rec))
+
+        # main avec --prompt
+        log_dir = self.tmp / "logs-md-tty"
+        stdout_prompt = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stdout", stdout_prompt),
+            mock.patch("compile.chat", return_value={"content": answer}),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main(["--root", str(self.root), "--prompt", "q", "--digest", "", "--log-dir", str(log_dir)])
+        self.assertEqual((code, stdout_prompt.getvalue()), (0, expected))
+        log_file = next(log_dir.glob("cli-*.jsonl"))
+        raw_log = log_file.read_text(encoding="utf-8")
+        self.assertNotIn("\\u001b[1m", raw_log)
+        self.assertNotIn("\x1b[1m", raw_log)
+
+    def test_plain_text_for_non_tty_no_color_and_term_dumb(self) -> None:
+        answer = "# Titre\n**gras** et `code`"
+        cases = (
+            ("non_tty", io.StringIO, {}),
+            ("no_color", FakeTTY, {"NO_COLOR": "1"}),
+            ("term_dumb", FakeTTY, {"TERM": "dumb"}),
+        )
+        for label, factory, extra_env in cases:
+            with self.subTest(label=label):
+                out_reply = factory()
+                session = self.session({"content": answer}, flags=())
+                with (
+                    mock.patch.dict(os.environ, self.clean_env(**extra_env), clear=True),
+                    mock.patch.object(sys, "stdout", out_reply),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    session._reply("q")
+                self.assertEqual(out_reply.getvalue(), answer + "\n")
+
+                out_prompt = factory()
+                with (
+                    mock.patch.dict(os.environ, self.clean_env(**extra_env), clear=True),
+                    mock.patch.object(sys, "stdout", out_prompt),
+                    mock.patch("compile.chat", return_value={"content": answer}),
+                    redirect_stderr(io.StringIO()),
+                ):
+                    code = cli.main([
+                        "--root", str(self.root), "--prompt", "q", "--digest", "",
+                        "--log-dir", str(self.tmp / f"logs-md-{label}"),
+                    ])
+                self.assertEqual((code, out_prompt.getvalue()), (0, answer + "\n"))
+
+
 if __name__ == "__main__":
     unittest.main()
