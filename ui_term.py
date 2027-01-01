@@ -9,6 +9,7 @@ import sys
 import termios
 import threading
 import time
+import unicodedata
 from contextlib import suppress
 from typing import Any, Callable
 
@@ -61,6 +62,16 @@ _FENCE_OPEN_RE = re.compile(r"^[ \t]*(`{3,})[^`]*$")
 _FENCE_CLOSE_RE = re.compile(r"^[ \t]*(`{3,})$")
 _HEADING_RE = re.compile(r"^#{1,6} (.*)$")
 _BULLET_RE = re.compile(r"^([ \t]*)[-*] (.*)$")
+_TABLE_BORDER = "\033[2;38;5;141m"
+_NO_TABLE_BORDER = "\033[22;39m"
+_TABLE_START_RE = re.compile(r"^ {0,3}\|")
+_TABLE_DELIM_CELL_RE = re.compile(r"^:?-+:?$")
+_SGR_RE = re.compile(r"\033\[[0-9;]*m")
+_SGR_CLOSE: dict[str, str] = {
+    _BOLD: _NO_BOLD,
+    _ITALIC: _NO_ITALIC,
+    _CODE: _NO_CODE,
+}
 _history: Any = None
 
 
@@ -264,13 +275,338 @@ def _render_inline(text: str, *, in_bold: bool = False) -> str:
     return "".join(out)
 
 
-def render_markdown(text: str, *, color: bool) -> str:
+def _char_width(ch: str) -> int:
+    """Return terminal column width of a single Unicode character."""
+    if unicodedata.category(ch) in ("Mn", "Me", "Cf"):
+        return 0
+    if unicodedata.east_asian_width(ch) in ("W", "F"):
+        return 2
+    return 1
+
+
+def _visible_width(text: str) -> int:
+    """Measure terminal column width ignoring ANSI SGR sequences."""
+    plain = _SGR_RE.sub("", text) if "\033" in text else text
+    if plain.isascii():
+        return len(plain)
+    total = 0
+    prev_w = 0
+    for ch in plain:
+        if ch == "\ufe0f":
+            if prev_w == 1:
+                total += 1
+                prev_w = 2
+            continue
+        w = _char_width(ch)
+        total += w
+        if w > 0:
+            prev_w = w
+    return total
+
+
+def _split_table_row(line: str) -> list[str]:
+    """Split a Markdown table row on unescaped ``|`` and normalize cells."""
+    body = line.lstrip(" ")[1:].rstrip(" \t")
+    cells: list[str] = []
+    buf: list[str] = []
+    ended_with_pipe = False
+    i = 0
+    n = len(body)
+    while i < n:
+        ch = body[i]
+        if ch == "\\" and i + 1 < n and body[i + 1] == "|":
+            buf.append("|")
+            ended_with_pipe = False
+            i += 2
+            continue
+        if ch == "|":
+            cells.append("".join(buf).replace("\t", " ").strip())
+            buf.clear()
+            ended_with_pipe = True
+            i += 1
+            continue
+        buf.append(ch)
+        ended_with_pipe = False
+        i += 1
+    if not ended_with_pipe:
+        cells.append("".join(buf).replace("\t", " ").strip())
+    return cells
+
+
+def _cell_align(delim: str) -> str:
+    left = delim.startswith(":")
+    right = delim.endswith(":")
+    if left and right:
+        return "center"
+    if right:
+        return "right"
+    return "left"
+
+
+def _fit_widths(natural: list[int], max_width: int) -> list[int] | None:
+    """Compute column widths fitting in ``max_width``, shrinking widest columns first."""
+    ncols = len(natural)
+    budget = max_width - (3 * ncols + 1)
+    mins = [min(w, 3) for w in natural]
+    if budget < sum(mins):
+        return None
+    if sum(natural) <= budget:
+        return list(natural)
+    widths = list(natural)
+    excess = sum(widths) - budget
+    order = sorted(range(ncols), key=lambda idx: widths[idx], reverse=True)
+    end = 0
+    target = 0
+    while excess > 0:
+        cur = widths[order[end]]
+        while end < ncols and widths[order[end]] == cur:
+            end += 1
+        next_level = max(widths[order[end]] if end < ncols else 3, 3)
+        step = cur - next_level
+        max_drop = step * end
+        if max_drop <= excess:
+            excess -= max_drop
+            target = next_level
+        else:
+            q, r = divmod(excess, end)
+            for k, idx in enumerate(order[:end]):
+                widths[idx] = cur - q - (1 if k < r else 0)
+            return widths
+    for idx in order[:end]:
+        widths[idx] = target
+    return widths
+
+
+def _tokenize_styled(text: str) -> list[tuple[bool, list[tuple[str, int, tuple[str, ...]]]]]:
+    """Split styled text into alternating space-run and word tokens of visual clusters."""
+    tokens: list[tuple[bool, list[tuple[str, int, tuple[str, ...]]]]] = []
+    cur_is_space: bool | None = None
+    cur_clusters: list[tuple[str, int, tuple[str, ...]]] = []
+    stack: list[str] = []
+    state: tuple[str, ...] = ()
+
+    def _emit_char(ch: str, w: int) -> None:
+        nonlocal cur_is_space
+        if w == 0:
+            if cur_clusters:
+                prev_text, prev_w, prev_state = cur_clusters[-1]
+                if ch == "\ufe0f" and prev_w == 1:
+                    prev_w = 2
+                cur_clusters[-1] = (prev_text + ch, prev_w, prev_state)
+            else:
+                cur_is_space = False
+                cur_clusters.append((ch, 0, state))
+            return
+        is_space = ch == " "
+        if cur_is_space is None:
+            cur_is_space = is_space
+        elif is_space != cur_is_space:
+            tokens.append((cur_is_space, cur_clusters[:]))
+            cur_clusters.clear()
+            cur_is_space = is_space
+        cur_clusters.append((ch, w, state))
+
+    pos = 0
+    n = len(text)
+    has_ansi = "\033" in text
+    while pos < n:
+        if has_ansi and text[pos] == "\033":
+            m = _SGR_RE.match(text, pos)
+            if m:
+                code = m.group(0)
+                if code in _SGR_CLOSE:
+                    stack.append(code)
+                    state = tuple(stack)
+                elif code in (_NO_BOLD, _NO_ITALIC, _NO_CODE):
+                    for idx in range(len(stack) - 1, -1, -1):
+                        if _SGR_CLOSE[stack[idx]] == code:
+                            del stack[idx]
+                            break
+                    state = tuple(stack)
+                pos = m.end()
+                continue
+        ch = text[pos]
+        w = 1 if ord(ch) < 128 else _char_width(ch)
+        _emit_char(ch, w)
+        pos += 1
+    if cur_clusters and cur_is_space is not None:
+        tokens.append((cur_is_space, cur_clusters))
+    return tokens
+
+
+def _render_styled_line(clusters: list[tuple[str, int, tuple[str, ...]]]) -> str:
+    """Emit a wrapped line with minimal SGR transitions and all active styles closed."""
+    out: list[str] = []
+    active: tuple[str, ...] = ()
+    for ch, _, state in clusters:
+        if state != active:
+            common = 0
+            limit = min(len(active), len(state))
+            while common < limit and active[common] == state[common]:
+                common += 1
+            for code in reversed(active[common:]):
+                out.append(_SGR_CLOSE[code])
+            for code in state[common:]:
+                out.append(code)
+            active = state
+        out.append(ch)
+    for code in reversed(active):
+        out.append(_SGR_CLOSE[code])
+    return "".join(out)
+
+
+def _wrap_cell(text: str, col_width: int) -> list[tuple[str, int]] | None:
+    """Wrap a styled cell to ``col_width``; return None if a cluster cannot fit."""
+    if not text:
+        return [("", 0)]
+    tokens = _tokenize_styled(text)
+    if not tokens:
+        return [("", 0)]
+    lines: list[tuple[str, int]] = []
+    line: list[tuple[str, int, tuple[str, ...]]] = []
+    line_w = 0
+    pending: list[tuple[str, int, tuple[str, ...]]] = []
+    pending_w = 0
+
+    def _flush() -> None:
+        nonlocal line, line_w
+        lines.append((_render_styled_line(line), line_w))
+        line = []
+        line_w = 0
+
+    for is_space, clusters in tokens:
+        tok_w = sum(w for _, w, _ in clusters)
+        if is_space:
+            pending.extend(clusters)
+            pending_w += tok_w
+            continue
+        if line and line_w + pending_w + tok_w <= col_width:
+            line.extend(pending)
+            line.extend(clusters)
+            line_w += pending_w + tok_w
+            pending = []
+            pending_w = 0
+            continue
+        if line:
+            _flush()
+            pending = []
+            pending_w = 0
+        elif pending and pending_w + tok_w <= col_width:
+            line.extend(pending)
+            line_w += pending_w
+            pending = []
+            pending_w = 0
+        else:
+            pending = []
+            pending_w = 0
+        if tok_w <= col_width:
+            line.extend(clusters)
+            line_w += tok_w
+        else:
+            for cl in clusters:
+                cw = cl[1]
+                if cw > col_width:
+                    return None
+                if line and line_w + cw > col_width:
+                    _flush()
+                line.append(cl)
+                line_w += cw
+    if line:
+        _flush()
+    return lines or [("", 0)]
+
+
+def _align_cell(text: str, text_width: int, col_width: int, align: str) -> str:
+    pad = col_width - text_width
+    if pad <= 0:
+        return text
+    if align == "right":
+        return f"{' ' * pad}{text}"
+    if align == "center":
+        left = pad // 2
+        return f"{' ' * left}{text}{' ' * (pad - left)}"
+    return f"{text}{' ' * pad}"
+
+
+def _border_line(left: str, mid: str, right: str, widths: list[int]) -> str:
+    body = mid.join("─" * (w + 2) for w in widths)
+    return f"{_TABLE_BORDER}{left}{body}{right}{_NO_TABLE_BORDER}"
+
+
+def _render_table(
+    header_cells: list[str],
+    delim_cells: list[str],
+    body_lines: list[str],
+    max_width: int,
+) -> list[str] | None:
+    """Render a parsed Markdown table as Unicode box lines, or None if it cannot fit."""
+    ncols = len(header_cells)
+    aligns = [_cell_align(d) for d in delim_cells]
+    styled_header: list[tuple[str, int]] = []
+    for cell in header_cells:
+        content = _render_inline(cell, in_bold=True)
+        styled = f"{_BOLD}{content}{_NO_BOLD}" if content else ""
+        styled_header.append((styled, _visible_width(styled)))
+    styled_rows: list[list[tuple[str, int]]] = [styled_header]
+    for raw in body_lines:
+        cells = _split_table_row(raw)
+        if len(cells) < ncols:
+            cells.extend([""] * (ncols - len(cells)))
+        elif len(cells) > ncols:
+            cells = [*cells[: ncols - 1], " | ".join(cells[ncols - 1 :])]
+        styled_rows.append([(s := _render_inline(cell), _visible_width(s)) for cell in cells])
+
+    natural = [max(row[col][1] for row in styled_rows) for col in range(ncols)]
+    widths = _fit_widths(natural, max_width)
+    if widths is None:
+        return None
+
+    sep = f"{_TABLE_BORDER}│{_NO_TABLE_BORDER}"
+    out: list[str] = [_border_line("┌", "┬", "┐", widths)]
+    for row_idx, row in enumerate(styled_rows):
+        wrapped_row: list[list[tuple[str, int]]] = []
+        height = 1
+        for col_idx, col_w in enumerate(widths):
+            styled, cell_w = row[col_idx]
+            if cell_w <= col_w:
+                wrapped = [(styled, cell_w)]
+            else:
+                maybe = _wrap_cell(styled, col_w)
+                if maybe is None:
+                    return None
+                wrapped = maybe
+            wrapped_row.append(wrapped)
+            if len(wrapped) > height:
+                height = len(wrapped)
+        for line_idx in range(height):
+            parts = [sep]
+            for col_idx, col_w in enumerate(widths):
+                cell_lines = wrapped_row[col_idx]
+                if line_idx < len(cell_lines):
+                    cell_text, cell_w = cell_lines[line_idx]
+                    aligned = _align_cell(cell_text, cell_w, col_w, aligns[col_idx])
+                else:
+                    aligned = " " * col_w
+                parts.append(f" {aligned} ")
+                parts.append(sep)
+            out.append("".join(parts))
+        if row_idx == 0:
+            out.append(_border_line("├", "┼", "┤", widths))
+    out.append(_border_line("└", "┴", "┘", widths))
+    return out
+
+
+def render_markdown(text: str, *, color: bool, width: int | None = None) -> str:
     """Render a minimal Markdown subset as ANSI sequences when ``color`` is true."""
     if not color or not text:
         return text
+    lines = text.split("\n")
     out: list[str] = []
     fence_len = 0
-    for line in text.split("\n"):
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
         if fence_len:
             close = _FENCE_CLOSE_RE.match(line)
             if close and len(close.group(1)) >= fence_len:
@@ -278,22 +614,43 @@ def render_markdown(text: str, *, color: bool) -> str:
                 out.append(f"{_DIM}{line}{_NO_DIM}")
             else:
                 out.append(line)
+            i += 1
             continue
         opening = _FENCE_OPEN_RE.match(line)
         if opening:
             fence_len = len(opening.group(1))
             out.append(f"{_DIM}{line}{_NO_DIM}")
+            i += 1
             continue
+        if i + 1 < n and _TABLE_START_RE.match(line) and _TABLE_START_RE.match(lines[i + 1]):
+            header_cells = _split_table_row(line)
+            delim_cells = _split_table_row(lines[i + 1])
+            if header_cells and len(delim_cells) == len(header_cells) and all(
+                _TABLE_DELIM_CELL_RE.match(cell) for cell in delim_cells
+            ):
+                if width is None:
+                    width = shutil.get_terminal_size().columns
+                end = i + 2
+                while end < n and _TABLE_START_RE.match(lines[end]):
+                    end += 1
+                src_lines = lines[i:end]
+                rendered = _render_table(header_cells, delim_cells, src_lines[2:], width)
+                out.extend(src_lines if rendered is None else rendered)
+                i = end
+                continue
         heading = _HEADING_RE.match(line)
         if heading:
             content = _render_inline(heading.group(1), in_bold=True)
             out.append(f"{_BOLD}{content}{_NO_BOLD}" if content else "")
+            i += 1
             continue
         bullet = _BULLET_RE.match(line)
         if bullet:
             out.append(f"{bullet.group(1)}• {_render_inline(bullet.group(2))}")
+            i += 1
             continue
         out.append(_render_inline(line))
+        i += 1
     return "\n".join(out)
 
 

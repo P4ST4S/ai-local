@@ -570,6 +570,286 @@ class TestRenderMarkdown(unittest.TestCase):
             self.assertLess(time.monotonic() - started, 1.0)
 
 
+class TestRenderMarkdownTables(unittest.TestCase):
+    _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+    def _strip(self, text: str) -> str:
+        return self._ANSI_RE.sub("", text)
+
+    def _vis_width(self, line: str) -> int:
+        return ui_term._visible_width(line)
+
+    def test_simple_table_and_three_alignments(self) -> None:
+        md = (
+            "| L | C | R |\n"
+            "| :--- | :---: | ---: |\n"
+            "| a | bb | ccc |\n"
+            "| long | x | 1 |\n"
+        )
+        out = ui_term.render_markdown(md, color=True, width=80)
+        self.assertNotIn("\033[0m", out)
+        self.assertEqual(
+            self._strip(out),
+            "┌──────┬────┬─────┐\n"
+            "│ L    │ C  │   R │\n"
+            "├──────┼────┼─────┤\n"
+            "│ a    │ bb │ ccc │\n"
+            "│ long │ x  │   1 │\n"
+            "└──────┴────┴─────┘\n",
+        )
+        # Center alignment puts extra space on the right.
+        md_center = (
+            "| Title |\n"
+            "| :---: |\n"
+            "| ab |\n"
+        )
+        self.assertEqual(
+            self._strip(ui_term.render_markdown(md_center, color=True, width=80)),
+            "┌───────┐\n"
+            "│ Title │\n"
+            "├───────┤\n"
+            "│  ab   │\n"
+            "└───────┘\n",
+        )
+        # Optional trailing pipe and up to 3 leading spaces; zero body rows valid.
+        md_empty = "   | A | B\n  | --- | ---:"
+        self.assertEqual(
+            self._strip(ui_term.render_markdown(md_empty, color=True, width=80)),
+            "┌───┬───┐\n"
+            "│ A │ B │\n"
+            "├───┼───┤\n"
+            "└───┴───┘",
+        )
+        # 4 leading spaces is not a table.
+        indented = "    | A | B |\n    | --- | --- |"
+        self.assertEqual(ui_term.render_markdown(indented, color=True, width=80), indented)
+
+    def test_inline_styles_alignment_and_exact_sgr(self) -> None:
+        md = (
+            "| Name | Role |\n"
+            "| --- | ---: |\n"
+            "| **Al** | `dev` |\n"
+            "| *B* | **x** |\n"
+        )
+        out = ui_term.render_markdown(md, color=True, width=80)
+        self.assertNotIn("\033[0m", out)
+        self.assertEqual(
+            self._strip(out),
+            "┌──────┬──────┐\n"
+            "│ Name │ Role │\n"
+            "├──────┼──────┤\n"
+            "│ Al   │  dev │\n"
+            "│ B    │    x │\n"
+            "└──────┴──────┘\n",
+        )
+        b = "\033[2;38;5;141m"
+        nb = "\033[22;39m"
+        lines = out.split("\n")
+        self.assertEqual(lines[0], f"{b}┌──────┬──────┐{nb}")
+        self.assertEqual(lines[1], f"{b}│{nb} \033[1mName\033[22m {b}│{nb} \033[1mRole\033[22m {b}│{nb}")
+        self.assertEqual(lines[2], f"{b}├──────┼──────┤{nb}")
+        self.assertEqual(lines[3], f"{b}│{nb} \033[1mAl\033[22m   {b}│{nb}  \033[36mdev\033[39m {b}│{nb}")
+        self.assertEqual(lines[4], f"{b}│{nb} \033[3mB\033[23m    {b}│{nb}    \033[1mx\033[22m {b}│{nb}")
+        self.assertEqual(lines[5], f"{b}└──────┴──────┘{nb}")
+
+    def test_header_uses_in_bold_and_triple_star_stays_literal(self) -> None:
+        md = (
+            "| **H** *i* | ***lit*** |\n"
+            "| --- | --- |\n"
+            "| ***x*** | ok |\n"
+        )
+        out = ui_term.render_markdown(md, color=True, width=80)
+        self.assertNotIn("\033[22m\033[1m", out)
+        self.assertIn("\033[1mH \033[3mi\033[23m\033[22m", out)
+        self.assertIn("***lit***", self._strip(out))
+        self.assertIn("***x***", self._strip(out))
+
+    def test_fenced_table_ignored_closed_and_unclosed(self) -> None:
+        closed = "```md\n| a | b |\n| --- | --- |\n| 1 | 2 |\n```"
+        rendered = ui_term.render_markdown(closed, color=True, width=80)
+        self.assertEqual(rendered.splitlines()[1:4], ["| a | b |", "| --- | --- |", "| 1 | 2 |"])
+        self.assertNotIn("┌", rendered)
+
+        unclosed = "```md\n| a | b |\n| --- | --- |\n| 1 | 2 |"
+        rendered2 = ui_term.render_markdown(unclosed, color=True, width=80)
+        self.assertEqual(rendered2.splitlines()[1:], ["| a | b |", "| --- | --- |", "| 1 | 2 |"])
+        self.assertNotIn("┌", rendered2)
+
+    def test_wrap_narrow_and_80_columns_preserves_all_words(self) -> None:
+        words = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "superlongwordwithoutspaces"]
+        long_text = " ".join(words)
+        md = (
+            "| ID | Description |\n"
+            "| --- | --- |\n"
+            f"| 1 | {long_text} |\n"
+        )
+        for max_w in (20, 80):
+            with self.subTest(width=max_w):
+                out = ui_term.render_markdown(md, color=True, width=max_w)
+                plain_lines = self._strip(out).split("\n")
+                self.assertIn("┌", plain_lines[0])
+                for line in plain_lines:
+                    self.assertLessEqual(self._vis_width(line), max_w)
+                joined_no_borders = "".join(
+                    ch for line in plain_lines for ch in line if ch not in "┌┬┐├┼┤└┴┘─│ "
+                )
+                for word in words:
+                    self.assertIn(word, joined_no_borders)
+
+    def test_style_reopened_across_wrap_and_border_isolated(self) -> None:
+        md = (
+            "| H |\n"
+            "| --- |\n"
+            "| **one two three four** |\n"
+            "| `code span wrap` |\n"
+        )
+        out = ui_term.render_markdown(md, color=True, width=10)
+        self.assertNotIn("\033[0m", out)
+        # Inner content column width is 6 (10 - 4).
+        bold_lines = [l for l in out.split("\n") if "one" in l or "two" in l or "three" in l or "four" in l]
+        self.assertGreaterEqual(len(bold_lines), 3)
+        for line in bold_lines:
+            self.assertIn("\033[1m", line)
+            self.assertIn("\033[22m", line)
+            self.assertTrue(line.endswith("\033[22;39m"))
+            self.assertLessEqual(self._vis_width(line), 10)
+        code_lines = [l for l in out.split("\n") if "code" in l or "span" in l or "wrap" in l]
+        self.assertGreaterEqual(len(code_lines), 3)
+        for line in code_lines:
+            self.assertIn("\033[36m", line)
+            self.assertIn("\033[39m", line)
+            self.assertLessEqual(self._vis_width(line), 10)
+
+    def test_color_false_returns_raw_table(self) -> None:
+        md = "| A | B |\n| --- | --- |\n| 1 | 2 |\n"
+        self.assertEqual(ui_term.render_markdown(md, color=False, width=10), md)
+
+    def test_escaped_pipe_short_and_long_rows_and_tabs(self) -> None:
+        md = (
+            "| A | B |\n"
+            "| --- | --- |\n"
+            "| a\\|b | `x\\|y` |\n"
+            "| only |\n"
+            "| one | two | three | four |\n"
+            "| t1\tt2 | ok |\n"
+        )
+        out = ui_term.render_markdown(md, color=True, width=80)
+        plain = self._strip(out)
+        expected_lines = [
+            "┌───────┬────────────────────┐",
+            "│ A     │ B                  │",
+            "├───────┼────────────────────┤",
+            "│ a|b   │ x|y                │",
+            "│ only  │                    │",
+            "│ one   │ two | three | four │",
+            "│ t1 t2 │ ok                 │",
+            "└───────┴────────────────────┘",
+        ]
+        self.assertEqual(plain, "\n".join(expected_lines) + "\n")
+
+    def test_mismatched_delimiter_renders_as_today(self) -> None:
+        md = "| A | B |\n| --- |\n| 1 | 2 |"
+        with mock.patch("shutil.get_terminal_size") as gts:
+            out = ui_term.render_markdown(md, color=True)
+        gts.assert_not_called()
+        self.assertEqual(out, md)
+        # Non-delimiter second line does not trigger table or terminal size lookup.
+        md2 = "| **A** | B |\n| c | d |"
+        with mock.patch("shutil.get_terminal_size") as gts:
+            out2 = ui_term.render_markdown(md2, color=True)
+        gts.assert_not_called()
+        self.assertEqual(out2, "| \033[1mA\033[22m | B |\n| c | d |")
+
+    def test_wide_characters_and_variation_selector(self) -> None:
+        md = (
+            "| K | V |\n"
+            "| --- | ---: |\n"
+            "| 日本 | ok |\n"
+            "| ✅ | ⚠️ |\n"
+        )
+        out = ui_term.render_markdown(md, color=True, width=80)
+        plain = self._strip(out)
+        self.assertEqual(
+            plain,
+            "┌──────┬────┐\n"
+            "│ K    │  V │\n"
+            "├──────┼────┤\n"
+            "│ 日本 │ ok │\n"
+            "│ ✅   │ ⚠️ │\n"
+            "└──────┴────┘\n",
+        )
+        for line in plain.splitlines():
+            self.assertEqual(self._vis_width(line), 13)
+
+        # Wrapping never separates U+FE0F or combining mark from base.
+        md_wrap = "| E |\n| --- |\n| ⚠️⚠️⚠️ |\n| e\u0301e\u0301e\u0301e\u0301 |"
+        wrapped = ui_term.render_markdown(md_wrap, color=True, width=7)  # content width 3
+        for line in self._strip(wrapped).split("\n"):
+            self.assertLessEqual(self._vis_width(line), 7)
+            self.assertNotIn("│ \ufe0f", line)
+            self.assertNotIn("│ \u0301", line)
+
+    def test_too_narrow_returns_source_unchanged(self) -> None:
+        md = "| Alpha | Beta |\n| --- | --- |\n| one | two |"
+        # Minimum width for 2 cols with min 3 each is 3+3 + 3*2 + 1 = 13.
+        self.assertEqual(ui_term.render_markdown(md, color=True, width=12), md)
+        rendered_13 = ui_term.render_markdown(md, color=True, width=13)
+        self.assertIn("┌", rendered_13)
+        for line in self._strip(rendered_13).split("\n"):
+            self.assertLessEqual(self._vis_width(line), 13)
+
+    def test_text_before_and_after_table(self) -> None:
+        md = (
+            "# Title\n"
+            "Before **bold**\n"
+            "| A | B |\n"
+            "| --- | --- |\n"
+            "| 1 | 2 |\n"
+            "After *italic*\n"
+            "- item"
+        )
+        out = ui_term.render_markdown(md, color=True, width=80)
+        plain = self._strip(out)
+        self.assertEqual(
+            plain,
+            "Title\n"
+            "Before bold\n"
+            "┌───┬───┐\n"
+            "│ A │ B │\n"
+            "├───┼───┤\n"
+            "│ 1 │ 2 │\n"
+            "└───┴───┘\n"
+            "After italic\n"
+            "• item",
+        )
+        self.assertTrue(out.startswith("\033[1mTitle\033[22m\nBefore \033[1mbold\033[22m\n"))
+        self.assertTrue(out.endswith("\nAfter \033[3mitalic\033[23m\n• item"))
+
+    def test_default_width_from_columns_env(self) -> None:
+        md = "| Col | Description |\n| --- | --- |\n| a | word1 word2 word3 word4 word5 word6 |"
+        with mock.patch.dict(os.environ, {"COLUMNS": "24"}, clear=False):
+            out = ui_term.render_markdown(md, color=True)
+        plain_lines = self._strip(out).split("\n")
+        self.assertIn("┌", plain_lines[0])
+        for line in plain_lines:
+            self.assertLessEqual(self._vis_width(line), 24)
+
+    def test_performance_large_table_and_huge_cell(self) -> None:
+        rows = ["| K | V |", "| --- | --- |"] + [f"| r{i} | **val** {i} |" for i in range(2000)]
+        t0 = time.monotonic()
+        out = ui_term.render_markdown("\n".join(rows), color=True, width=80)
+        self.assertLess(time.monotonic() - t0, 2.0)
+        self.assertIn("r1999", out)
+
+        huge = "word " * 4000
+        md_huge = f"| H |\n| --- |\n| {huge} |"
+        t1 = time.monotonic()
+        out_huge = ui_term.render_markdown(md_huge, color=True, width=80)
+        self.assertLess(time.monotonic() - t1, 2.0)
+        for line in self._strip(out_huge).split("\n"):
+            self.assertLessEqual(self._vis_width(line), 80)
+
+
 class TestLogo(unittest.TestCase):
     _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
 

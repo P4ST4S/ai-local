@@ -2037,6 +2037,41 @@ class TestMarkdownOutput(Base):
         self.assertNotIn("\\u001b[1m", raw_log)
         self.assertNotIn("\x1b[1m", raw_log)
 
+    def test_table_answer_renders_boxes_on_tty_and_keeps_raw_history_and_log(self) -> None:
+        answer = "| Nom | Note |\n| --- | ---: |\n| **Ada** | 20 |"
+        session = self.session({"content": answer}, flags=())
+        tty_out = FakeTTY()
+        with (
+            mock.patch.dict(os.environ, self.clean_env(COLUMNS="80"), clear=True),
+            mock.patch.object(sys, "stdout", tty_out),
+            redirect_stderr(io.StringIO()),
+        ):
+            session._reply("tableau")
+        self.assertIn("┌", tty_out.getvalue())
+        self.assertIn("│", tty_out.getvalue())
+        self.assertIn("└", tty_out.getvalue())
+        self.assertNotIn("\033[0m", tty_out.getvalue())
+        self.assertEqual(session.history[-1]["content"], answer)
+        raw_rec = json.dumps(self.records()[-1])
+        self.assertNotIn("┌", raw_rec)
+        self.assertNotIn("│", raw_rec)
+        self.assertNotIn("\x1b", raw_rec)
+        self.assertNotIn("\\u001b", raw_rec)
+
+        plain_out = io.StringIO()
+        session2 = self.session({"content": answer}, flags=())
+        with (
+            mock.patch.dict(os.environ, self.clean_env(), clear=True),
+            mock.patch.object(sys, "stdout", plain_out),
+            redirect_stderr(io.StringIO()),
+        ):
+            session2._reply("tableau")
+        self.assertEqual(plain_out.getvalue(), answer + "\n")
+        self.assertEqual(session2.history[-1]["content"], answer)
+        log_raw = self.log.read_text(encoding="utf-8")
+        for forbidden in ("┌", "│", "└", "\x1b", "\\u001b"):
+            self.assertNotIn(forbidden, log_raw)
+
     def test_plain_text_for_non_tty_no_color_and_term_dumb(self) -> None:
         answer = "# Titre\n**gras** et `code`"
         cases = (
