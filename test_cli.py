@@ -1646,7 +1646,7 @@ class TestHooksAndState(Base):
         )
         with mock.patch.object(tools_rw, "run_test", wraps=tools_rw.run_test) as spy:
             self.assertEqual(self.turn(session)[0], "final")
-        self.assertEqual(spy.call_args.args[3], 1_000_000)
+        self.assertEqual(spy.call_args.args[3], cli.RUN_TEST_MAX_CHARS)
 
         # La sortie compressée est renvoyée au modèle et affichée sur stderr
         test_msg = self.fake.payloads[1]["messages"][-1]["content"]
@@ -1960,6 +1960,37 @@ class TestMcpIntegration(Base):
                 "--prompt", "q", "--digest", "", "--log-dir", str(self.tmp / "logs-mcp"),
             ])
         self.assertEqual(code, 0)
+
+
+class TestHookDetails(Base):
+    def test_session_notes_are_shown_before_being_persisted(self) -> None:
+        session = self.session(flags=())
+        session.call("MemoryAppend", {"text": "note de lecture"})
+        session.mode = "workspace-write"
+        with mock.patch.object(session, "approve", return_value=True) as approve:
+            session.call("MemoryAppend", {"text": "note suivante"})
+            self.assertIn("note de lecture", approve.call_args.args[0])
+            session.call("MemoryAppend", {"text": "troisième"})
+            self.assertNotIn("note de lecture", approve.call_args.args[0])
+        self.assertIn("note de lecture", self.text(".ai-local/memory.md"))
+
+    def test_external_error_text_is_not_logged(self) -> None:
+        session = self.session(calls(("McpCall", {"server": "s", "tool": "t"})), {"content": "fin"},
+                               flags=("--approval-mode", "full-access"))
+        session.mcp = {"s": {"command": ["x"], "tools": ["t"]}}
+        with mock.patch.object(tools_rw, "mcp_call", side_effect=tools_ro.ToolError("CONTENU_EXTERNE")):
+            self.turn(session)
+        self.assertIn("CONTENU_EXTERNE", self.fake.payloads[1]["messages"][-1]["content"])
+        self.assertNotIn("CONTENU_EXTERNE", self.log.read_text(encoding="utf-8"))
+
+    def test_archive_prefix_does_not_hide_errors(self) -> None:
+        self.turn(self.session(calls(("Read", {"path": "bench/absent.py"})), {"content": "fin"}, flags=()))
+        self.assertTrue(self.fake.payloads[1]["messages"][-1]["content"].startswith("Fichier introuvable"))
+
+    def test_outline_survives_a_pathological_file(self) -> None:
+        (self.root / "b.py").write_text("x = " + "-" * 100_000 + "1\n", encoding="utf-8")
+        (self.root / "c.py").write_text("def f(): pass\n", encoding="utf-8")
+        self.assertIn("1: def f", tools_ro.outline(self.root, 4000))
 
 
 if __name__ == "__main__":

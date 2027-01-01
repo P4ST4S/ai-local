@@ -381,6 +381,7 @@ class State:
         self.root = root.resolve()
         self._tasks: list[dict[str, Any]] = []
         self._notes: list[str] = []
+        self.unsaved: list[str] = []  # notes de session jamais montrées à une confirmation d'écriture
         self._tasks_loaded = False
         self._notes_loaded = False
         self._next_id = 1
@@ -515,6 +516,9 @@ class State:
             self._notes = self._notes[-MAX_NOTES:]
         if persist:
             self._save_notes()
+            self.unsaved.clear()
+        else:
+            self.unsaved = [*self.unsaved, line][-MAX_NOTES:]
         return line
 
     def read_notes(self, persist: bool) -> str:

@@ -11,6 +11,7 @@ import os
 import platform
 import re
 import signal
+import warnings
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
@@ -238,9 +239,11 @@ def env_info(root: Path, **extra: str) -> str:
 def _outline_py(source: str) -> list[str]:
     """Extrait les imports, classes, méthodes et fonctions (hors fonctions imbriquées) via `ast`."""
     try:
-        tree = ast.parse(source)
-    except SyntaxError as exc:
-        return [f"(syntaxe invalide, ligne {exc.lineno or '?'})"]
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")  # les SyntaxWarning du code lu pollueraient le terminal
+            tree = ast.parse(source)
+    except (SyntaxError, ValueError, RecursionError, MemoryError) as exc:
+        return [f"(syntaxe invalide, ligne {getattr(exc, 'lineno', None) or '?'})"]
     items: list[str] = []
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -374,7 +377,7 @@ def compress_output(text: str, log_path: Path, max_lines: int = 120, max_chars: 
         return text
     log_path.parent.mkdir(parents=True, exist_ok=True)
     fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8", newline="") as stream:
+    with os.fdopen(fd, "w", encoding="utf-8", errors="replace", newline="") as stream:
         os.fchmod(stream.fileno(), 0o600)
         stream.write(text)
     n_lines = len(lines)

@@ -32,7 +32,7 @@ import ui_term
 MODES = ("read-only", "workspace-write", "full-access")
 DEFAULT_MAX_STEPS = 8  # chercher, lire, modifier, tester, répondre ne tient pas dans les 5 d'agent.py
 TEST_TIMEOUT_S = 60
-RUN_TEST_MAX_CHARS = 1_000_000
+RUN_TEST_MAX_CHARS = 900_000  # le journal complet doit rester sous tools_ro.MAX_FILE_BYTES
 MAX_TASK_CHARS = 2000
 MAX_DELEGATIONS = 2
 SUBAGENT_TOOLS = ("Read", "Grep", "Glob", "Outline", "GitInspect")
@@ -297,18 +297,20 @@ class Session:
         if name != "Read":
             safe_name = re.sub(r"[^A-Za-z0-9_-]", "_", name)[:40] or "tool"
             archive_path = self.log_path.with_suffix("") / f"{self._log_seq + 1:03d}-{safe_name}.log"
-            compressed = tools_ro.compress_output(output, archive_path)
+            compressed = tools_ro.compress_output(output, archive_path, max_chars=min(16_000, self.num_ctx))
             if compressed != output:
                 self._log_seq += 1
                 self.compressed_logs.add(str(archive_path.resolve()))
                 output = compressed
-        if self._targets_archive(name, args):
+        if result["status"] == "ok" and self._targets_archive(name, args):
             output = ARCHIVE_PREFIX + output
         updated = {**result, "output": output}
         if name == "RunTest" and updated["approved"]:
             note(output)
         status = updated["status"]
         failed = output if status in ("blocked", "error") else None  # jamais la sortie d'un test
+        if failed and status == "error" and name in ("McpCall", "DelegateSubagent"):
+            failed = f"échec de {name} (détail non journalisé)"  # texte externe : c'est une sortie
         self.log(step, status, started, output, name, args, failed,
                  updated["approved"], updated["exit_code"], **log_extra)
         return updated
@@ -406,7 +408,8 @@ class Session:
                         raise tools_ro.ToolError("Arguments invalides : seul « text » (chaîne) est attendu.")
                     if tools_rw.looks_secret(args["text"]) or tools_rw.looks_secret(" ".join(args["text"].split())):
                         raise tools_ro.ToolError("Refusé : text ressemble à un secret.")
-                    question = f"Enregistrer cette note dans .ai-local/memory.md ?\n{safe(args['text'])}"
+                    notes = "\n".join([*self.state.unsaved, args["text"]])  # celles de read-only partent avec
+                    question = f"Enregistrer dans .ai-local/memory.md ?\n{safe(notes)}\n"
                     result["approved"] = self.approve(question)
                     if result["approved"]:
                         result["output"] = self.state.append(args, persist=True)
