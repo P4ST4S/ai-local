@@ -38,6 +38,16 @@ STYLES: dict[str, str] = {
 _SPINNER = ("|", "/", "-", "\\")
 _SPLASH_LABEL = "ai-local : vérification d'Ollama…"
 _FRAME_S = 0.08
+LOGO = "\n".join((
+    "  ╷ ╷ ╷",
+    "╭─┴─┴─┴─╮",
+    "┤ ▄▀█ █ ├   ▄▀█ █ ▄▄ █   █▀█ █▀▀ ▄▀█ █",
+    "┤ █▀█ █ ├   █▀█ █    █▄▄ █▄█ █▄▄ █▀█ █▄▄",
+    "╰─┬─┬─┬─╯   agent de code local · Ollama",
+    "  ╵ ╵ ╵",
+))
+_LOGO_RGB = ((0x7C, 0x3A, 0xED), (0xA8, 0x55, 0xF7), (0xC0, 0x84, 0xFC))
+_LOGO_256 = (93, 135, 141, 177)
 MENU_ROWS = 6
 _BOLD = "\033[1m"
 _NO_BOLD = "\033[22m"
@@ -114,6 +124,48 @@ def paint(text: str, style: str, stream: Any) -> str:
     if not use_color(stream):
         return text
     return "\n".join(f"{code}{line}{RESET}" if line else "" for line in text.split("\n"))
+
+
+def _logo_codes(width: int, *, truecolor: bool) -> list[str]:
+    """Calcule un code ANSI de premier plan par colonne pour le dégradé du logo."""
+    if truecolor:
+        left, mid, right = _LOGO_RGB
+        span = max(width - 1, 1)
+        codes: list[str] = []
+        for col in range(width):
+            pos = col / span
+            if pos <= 0.5:
+                a, b, t = left, mid, pos * 2
+            else:
+                a, b, t = mid, right, (pos - 0.5) * 2
+            r, g, bl = (round(a[i] + (b[i] - a[i]) * t) for i in range(3))
+            codes.append(f"\033[38;2;{r};{g};{bl}m")
+        return codes
+    return [
+        f"\033[38;5;{_LOGO_256[min(col * len(_LOGO_256) // max(width, 1), len(_LOGO_256) - 1)]}m"
+        for col in range(width)
+    ]
+
+
+def logo() -> str:
+    """Retourne le logo de démarrage teinté d'un dégradé violet, sans saut final."""
+    lines = LOGO.split("\n")
+    width = max(len(line) for line in lines)
+    truecolor = os.environ.get("COLORTERM", "").lower() in ("truecolor", "24bit")
+    codes = _logo_codes(width, truecolor=truecolor)
+    out: list[str] = []
+    for line in lines:
+        parts: list[str] = []
+        prev = ""
+        for col, ch in enumerate(line):
+            code = codes[col]
+            if code != prev:
+                parts.append(code)
+                prev = code
+            parts.append(ch)
+        parts.append(RESET)
+        out.append("".join(parts))
+    return "\n".join(out)
 
 
 def _is_word_char(ch: str) -> bool:

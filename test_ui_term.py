@@ -7,6 +7,7 @@ import importlib.util
 import io
 import os
 import pty
+import re
 import sys
 import termios
 import threading
@@ -562,6 +563,92 @@ class TestRenderMarkdown(unittest.TestCase):
             started = time.monotonic()
             ui_term.render_markdown(pathological, color=True)
             self.assertLess(time.monotonic() - started, 1.0)
+
+
+class TestLogo(unittest.TestCase):
+    _ANSI_RE = re.compile(r"\033\[[0-9;]*m")
+
+    def _per_col_codes(self, text: str) -> list[list[str]]:
+        rows: list[list[str]] = []
+        for line in text.split("\n"):
+            current = ""
+            cols: list[str] = []
+            pos = 0
+            while pos < len(line):
+                m = self._ANSI_RE.match(line, pos)
+                if m:
+                    current = m.group(0)
+                    pos = m.end()
+                else:
+                    cols.append(current)
+                    pos += 1
+            rows.append(cols)
+        return rows
+
+    def test_logo_constant_and_always_colored(self) -> None:
+        lines = ui_term.LOGO.split("\n")
+        self.assertEqual(len(lines), 6)
+        self.assertEqual(max(len(line) for line in lines), 40)
+        for line in lines:
+            self.assertEqual(line, line.rstrip(" "))
+        self.assertFalse(ui_term.LOGO.endswith("\n"))
+        self.assertEqual(
+            ui_term.LOGO,
+            "  ╷ ╷ ╷\n"
+            "╭─┴─┴─┴─╮\n"
+            "┤ ▄▀█ █ ├   ▄▀█ █ ▄▄ █   █▀█ █▀▀ ▄▀█ █\n"
+            "┤ █▀█ █ ├   █▀█ █    █▄▄ █▄█ █▄▄ █▀█ █▄▄\n"
+            "╰─┬─┬─┬─╯   agent de code local · Ollama\n"
+            "  ╵ ╵ ╵",
+        )
+        clean = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM", "COLORTERM")}
+        with mock.patch.dict(os.environ, {**clean, "NO_COLOR": "1", "TERM": "dumb"}, clear=True):
+            colored = ui_term.logo()
+        self.assertIn("\033[38;5;", colored)
+        self.assertEqual(self._ANSI_RE.sub("", colored), ui_term.LOGO)
+
+    def test_logo_truecolor_gradient(self) -> None:
+        clean = {k: v for k, v in os.environ.items() if k != "COLORTERM"}
+        for value in ("truecolor", "24bit"):
+            with self.subTest(colorterm=value), mock.patch.dict(
+                os.environ, {**clean, "COLORTERM": value}, clear=True
+            ):
+                rendered = ui_term.logo()
+                self.assertFalse(rendered.endswith("\n"))
+                self.assertNotIn("\033[38;5;", rendered)
+                self.assertEqual(self._ANSI_RE.sub("", rendered), ui_term.LOGO)
+                for line in rendered.split("\n"):
+                    self.assertTrue(line.endswith(ui_term.RESET))
+                per_col = self._per_col_codes(rendered)
+                # Identique d'une ligne à l'autre pour une même colonne.
+                longest = max(per_col, key=len)
+                for row in per_col:
+                    self.assertEqual(row, longest[: len(row)])
+                self.assertEqual(longest[0], "\033[38;2;124;58;237m")
+                self.assertEqual(longest[39], "\033[38;2;192;132;252m")
+                # Milieu proche de #A855F7 (168, 85, 247).
+                mid = [int(x) for x in longest[19][7:-1].split(";")]
+                for actual, expected in zip(mid, (168, 85, 247)):
+                    self.assertLessEqual(abs(actual - expected), 2)
+
+    def test_logo_256_colors_quarters(self) -> None:
+        clean = {k: v for k, v in os.environ.items() if k != "COLORTERM"}
+        for env_extra in ({}, {"COLORTERM": ""}, {"COLORTERM": "other"}):
+            with self.subTest(colorterm=env_extra), mock.patch.dict(
+                os.environ, {**clean, **env_extra}, clear=True
+            ):
+                rendered = ui_term.logo()
+                self.assertFalse(rendered.endswith("\n"))
+                self.assertNotIn("\033[38;2;", rendered)
+                self.assertEqual(self._ANSI_RE.sub("", rendered), ui_term.LOGO)
+                for line in rendered.split("\n"):
+                    self.assertTrue(line.endswith(ui_term.RESET))
+                per_col = self._per_col_codes(rendered)
+                longest = max(per_col, key=len)
+                for row in per_col:
+                    self.assertEqual(row, longest[: len(row)])
+                expected = [f"\033[38;5;{code}m" for code in (93, 135, 141, 177) for _ in range(10)]
+                self.assertEqual(longest, expected)
 
 
 if __name__ == "__main__":

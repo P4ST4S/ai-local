@@ -15,6 +15,7 @@ import logging
 import os
 import re
 import shlex
+import shutil
 import sys
 import termios
 import time
@@ -716,7 +717,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--digest", default=compiler.PINNED_DIGEST, help="digest attendu du modèle ; chaîne vide pour désactiver"
     )
     parser.add_argument("--no-color", action="store_true", help="sans couleurs (comme NO_COLOR)")
-    parser.add_argument("--no-splash", action="store_true", help="sans animations (démarrage et réflexion)")
+    parser.add_argument("--no-splash", action="store_true", help="sans logo ni animations (démarrage et réflexion)")
     parser.add_argument("--mcp-config", type=Path, default=None, metavar="FILE", help="configuration MCP hors racine")
     parser.add_argument("--log-dir", type=Path, default=agent.LOG_DIR, help="défaut : %(default)s")
     return parser
@@ -750,6 +751,16 @@ def main(argv: list[str] | None = None) -> int:
 
     args.log_dir.mkdir(parents=True, exist_ok=True)
     log_path = args.log_dir / f"cli-{datetime.now():%Y%m%d-%H%M%S-%f}.jsonl"
+    logo_width = max(len(line) for line in ui_term.LOGO.splitlines())
+    show_logo = (
+        args.prompt is None
+        and not args.no_splash
+        and sys.stdin.isatty()
+        and ui_term.use_color(sys.stdout)
+        and shutil.get_terminal_size().columns > logo_width
+    )
+    if show_logo:
+        print(ui_term.logo(), flush=True)
     use_splash = (
         args.prompt is None
         and not args.no_splash

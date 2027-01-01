@@ -2068,5 +2068,99 @@ class TestMarkdownOutput(Base):
                 self.assertEqual((code, out_prompt.getvalue()), (0, answer + "\n"))
 
 
+class TestLogoStartup(Base):
+    def clean_env(self, **extra: str) -> dict[str, str]:
+        env = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM", "COLORTERM")}
+        return {**env, "TERM": "xterm-256color", **extra}
+
+    def test_logo_printed_once_before_splash_and_repl_line(self) -> None:
+        stdout = FakeTTY()
+        stderr = FakeTTY()
+        seen_before_splash: list[str] = []
+
+        def fake_splash(check, on_done, stream, **_kwargs):
+            seen_before_splash.append(stdout.getvalue())
+            on_done(check())
+            return True
+
+        env = self.clean_env(COLORTERM="truecolor")
+        with mock.patch.dict(os.environ, env, clear=True):
+            expected_logo = ui_term.logo()
+            with (
+                mock.patch.object(sys, "stdin", FakeTTY()),
+                mock.patch.object(sys, "stdout", stdout),
+                mock.patch.object(sys, "stderr", stderr),
+                mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((41, 24))),
+                mock.patch("ui_term.splash", side_effect=fake_splash) as splash,
+                mock.patch("ui_term.setup_readline"),
+                mock.patch("compile.verify_digest", return_value=None),
+                mock.patch("ui_term.read_line", return_value="/exit"),
+            ):
+                code = cli.main(["--root", str(self.root), "--log-dir", str(self.tmp / "logs-logo")])
+        self.assertEqual(code, 0)
+        splash.assert_called_once()
+        self.assertEqual(seen_before_splash, [expected_logo + "\n"])
+        out = stdout.getvalue()
+        self.assertEqual(out.count(expected_logo), 1)
+        self.assertLess(out.index(expected_logo), out.index("ai-local CLI, mode "))
+
+    def test_logo_independent_of_digest_and_stderr(self) -> None:
+        stdout = FakeTTY()
+        env = self.clean_env()
+        with mock.patch.dict(os.environ, env, clear=True):
+            expected_logo = ui_term.logo()
+            with (
+                mock.patch.object(sys, "stdin", FakeTTY()),
+                mock.patch.object(sys, "stdout", stdout),
+                mock.patch.object(sys, "stderr", io.StringIO()),
+                mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((80, 24))),
+                mock.patch("ui_term.splash") as splash,
+                mock.patch("ui_term.setup_readline"),
+                mock.patch("compile.verify_digest", return_value=None),
+                mock.patch("ui_term.read_line", return_value="/exit"),
+            ):
+                code = cli.main([
+                    "--root", str(self.root), "--digest", "", "--log-dir", str(self.tmp / "logs-logo-nodigest"),
+                ])
+        self.assertEqual(code, 0)
+        splash.assert_not_called()
+        self.assertEqual(stdout.getvalue().count(expected_logo), 1)
+
+    def test_logo_skipped_when_conditions_not_met(self) -> None:
+        cases = (
+            ("stdin_non_tty", io.StringIO, FakeTTY, {}, (), 80),
+            ("stdout_non_tty", FakeTTY, io.StringIO, {}, (), 80),
+            ("no_color_env", FakeTTY, FakeTTY, {"NO_COLOR": "1"}, (), 80),
+            ("no_color_empty", FakeTTY, FakeTTY, {"NO_COLOR": ""}, (), 80),
+            ("no_color_flag", FakeTTY, FakeTTY, {}, ("--no-color",), 80),
+            ("term_dumb", FakeTTY, FakeTTY, {"TERM": "dumb"}, (), 80),
+            ("no_splash", FakeTTY, FakeTTY, {}, ("--no-splash",), 80),
+            ("prompt", FakeTTY, FakeTTY, {}, ("--prompt", "q"), 80),
+            ("narrow_equal", FakeTTY, FakeTTY, {}, (), 40),
+            ("narrow_small", FakeTTY, FakeTTY, {}, (), 30),
+        )
+        for label, stdin_cls, stdout_cls, extra_env, flags, cols in cases:
+            with self.subTest(label=label):
+                stdout = stdout_cls()
+                with (
+                    mock.patch.dict(os.environ, self.clean_env(**extra_env), clear=True),
+                    mock.patch.object(sys, "stdin", stdin_cls()),
+                    mock.patch.object(sys, "stdout", stdout),
+                    mock.patch.object(sys, "stderr", FakeTTY()),
+                    mock.patch("shutil.get_terminal_size", return_value=os.terminal_size((cols, 24))),
+                    mock.patch("ui_term.splash"),
+                    mock.patch("ui_term.setup_readline"),
+                    mock.patch("compile.verify_digest", return_value=None),
+                    mock.patch("compile.chat", return_value={"content": "ok"}),
+                    mock.patch("ui_term.read_line", return_value="/exit"),
+                    mock.patch("builtins.input", return_value="/exit"),
+                ):
+                    code = cli.main([
+                        "--root", str(self.root), "--log-dir", str(self.tmp / f"logs-skip-{label}"), *flags,
+                    ])
+                self.assertEqual(code, 0)
+                self.assertNotIn("agent de code local · Ollama", stdout.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()
