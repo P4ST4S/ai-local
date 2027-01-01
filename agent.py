@@ -47,6 +47,7 @@ def log_turn(
     tool_name: str | None = None,
     args: Any = None,
     error: str | None = None,
+    **extra: Any,
 ) -> None:
     """Ajoute une ligne JSONL. Seule la taille de la sortie est écrite, jamais son contenu."""
     text = json.dumps(args, ensure_ascii=False)
@@ -57,6 +58,7 @@ def log_turn(
         "status": status,
         "duration_ms": round((time.monotonic() - started) * 1000),
         "output_chars": len(output),
+        **extra,
     }
     if error:
         record["error"] = error[:200]

@@ -1,6 +1,6 @@
 # ai-local
 
-Compilateur local de briefs de sous-agent et agent en lecture seule (Ollama, bibliothèque standard Python). Sécurité : [docs/SECURITY.md](docs/SECURITY.md).
+Compilateur local de briefs de sous-agent, agent en lecture seule et CLI interactif (Ollama, bibliothèque standard Python). Sécurité : [docs/SECURITY.md](docs/SECURITY.md).
 
 ## Lancer l'agent
 
@@ -53,6 +53,44 @@ Le rapport va sur `stdout` ; le `stderr` de l'agent (brief, warnings, digest) es
 - **`completed`** n'est pas une preuve d'exactitude non plus : la réponse vient d'un modèle non fiable.
 - **Lint** : contrairement à `agent.py`, le harness n'est pas strict par défaut ; les warnings sont signalés et l'agent (lecture seule) s'exécute. `--strict-lint` refuse le brief (code 3).
 
+## CLI interactif
+
+`cli.py` est un REPL agentique : il lit, et selon le mode d'approbation modifie et teste le code sous `--root`. Il ne compile pas de brief (le contrat du brief est en lecture seule) : il réutilise le transport Ollama et la vérification du digest de `compile.py`, les outils de `tools_ro.py` et le journal d'`agent.py`.
+
+```bash
+python3 cli.py                                              # lecture seule sur le répertoire courant
+python3 cli.py --root ../projet --approval-mode workspace-write
+python3 cli.py --prompt "où est lu le digest ?"             # un seul tour, pour les scripts
+```
+
+| `--approval-mode` | Outils | Confirmation |
+| --- | --- | --- |
+| `read-only` (défaut) | `Read`, `Grep`, `Glob` | — |
+| `workspace-write` | + `ApplyPatch`, `RunTest` | `[y/N]` à chaque appel, sauf `--yes` |
+| `full-access` (exige `--allow-danger`) | les mêmes | aucune ; les bornes ci-dessous restent actives |
+
+Commandes : `/help`, `/mode <read-only|workspace-write>`, `/status`, `/diff`, `/undo`, `/clear`, `/exit`. `Ctrl+C` annule le tour en cours sans fermer la session.
+
+Autres flags : `--allow-dotenv`, `--allow-test CMD` (répétable), `--test-timeout` (60 s), `--max-steps` (8, plafond 10), `--num-ctx` (16384, plancher 8192), `--no-think`, `--digest`, `--log-dir`.
+
+### Bornes des outils d'écriture
+
+- **`ApplyPatch`** : `path` + `old` + `new` (`old` présent exactement une fois ; vide pour créer un fichier) ou `diff` unifié (les numéros de ligne des `@@` sont ignorés, le contexte doit être unique). Refus : hors de `--root` (symlinks compris), `.git/`, `.env` et `.env.*` sauf `--allow-dotenv`, journaux de session. Ni suppression ni renommage. Le diff affiché avant confirmation est celui qui sera écrit ; après écriture, le fichier est relu puis passé à `git status` / `git diff`.
+- **`RunTest`** : la commande doit commencer par `python3 -m unittest` (ou un préfixe `--allow-test`), suivi de drapeaux simples et de chemins sous `--root`. Pas de shell, délai strict (le groupe de processus est tué), sorties tronquées à la fin.
+- **`/undo`** : annule les patchs de la session un par un ; refuse si le fichier a changé depuis. Il n'annule pas les effets d'un test. La pile est perdue à la sortie.
+
+### Ce que ces bornes ne protègent pas
+
+- **Lancer un test, c'est exécuter du code**, y compris celui qu'`ApplyPatch` vient d'écrire, avec vos droits (réseau, fichiers hors `--root`). L'allowlist borne la commande, pas ce que le code fait. Avec `--yes` ou `full-access`, un modèle non fiable peut donc exécuter n'importe quoi : à réserver à un environnement jetable.
+- Les outils de lecture voient tout ce qui est sous `--root`, `.env` compris.
+
+### Session et journal
+
+- Entre deux demandes, seuls la demande et la réponse sont gardées (pas les sorties d'outils). Si le contexte sature (`truncate: false`), utiliser `/clear`.
+- Chaque tour affiche `[cli] {...}` sur `stderr` ; `needs_verification` vaut `true` dès que l'arrêt n'est pas une réponse finale normale (`forced_final`, `max_steps`, erreur, interruption).
+- `logs/cli-<horodatage>.jsonl` : une ligne par appel d'outil, `/undo` et fin de tour, avec `approval_mode`, `tool_name`, `approved`, `exit_code`, `status`. Les arguments (abrégés) sont écrits, jamais les sorties.
+- `--prompt` : codes de sortie d'`agent.py` (0, 1, 2, 4), plus 130 sur `Ctrl+C`. Sans `--yes`, la confirmation est lue sur `stdin` ; fin de flux = refus.
+
 ## Orchestration (Claude Code / agy)
 
 ### Invocation
@@ -92,7 +130,7 @@ Désactive le raisonnement sur le tool call. Sur cette machine (2 demandes × 2 
 ### Tests (hors ligne)
 
 ```bash
-python3 -m unittest test_harness test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
+python3 -m unittest test_cli test_harness test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
 ```
 
 Les tests de `bench/` passent par `discover` : `python3 -m unittest bench.test_bench` échoue depuis la racine.

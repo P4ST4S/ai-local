@@ -1,0 +1,274 @@
+"""Tests hors ligne du CLI interactif et des outils d'écriture (Ollama simulé)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import subprocess
+import tempfile
+import unittest
+from contextlib import redirect_stderr, redirect_stdout
+from pathlib import Path
+from unittest import mock
+
+import cli
+import tools_ro
+import tools_rw
+from test_agent import calls
+from test_compile import FakeOllama
+
+PATCH = ("ApplyPatch", {"path": "a.py", "old": "x = 1", "new": "x = 2"})
+TEST = ("RunTest", {"command": "python3 -m unittest"})
+
+
+class Base(unittest.TestCase):
+    """root/ est un dépôt git ; secret.txt est à côté, hors racine."""
+
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.tmp = Path(temp.name).resolve()
+        self.root = self.tmp / "root"
+        self.root.mkdir()
+        (self.root / "a.py").write_text("x = 1\ny = 1\n", encoding="utf-8")
+        (self.tmp / "secret.txt").write_text("SECRET\n", encoding="utf-8")
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        self.log = self.tmp / "logs" / "cli-test.jsonl"
+        self.log.parent.mkdir()
+        self.err = io.StringIO()
+
+    def text(self, name: str = "a.py") -> str:
+        return (self.root / name).read_text(encoding="utf-8")
+
+    def session(self, *replies: dict, flags: tuple[str, ...] = ("--approval-mode", "workspace-write")) -> cli.Session:
+        args = cli.build_parser().parse_args(["--root", str(self.root), *flags])
+        self.fake = FakeOllama(*replies)
+        return cli.Session(args, self.log, "abc (vérifié)", send=self.fake)
+
+    def turn(self, session: cli.Session, answers: list | None = None) -> tuple[str, str]:
+        """Un tour ; `answers` répond aux [y/N], et une question imprévue fait échouer le test."""
+        with mock.patch("builtins.input", side_effect=answers or []), redirect_stderr(self.err):
+            return session.turn("fais")
+
+    def command(self, session: cli.Session, line: str) -> str:
+        out = io.StringIO()
+        with redirect_stdout(out):
+            session.command(line)
+        return out.getvalue()
+
+    def records(self) -> list[dict]:
+        return [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()]
+
+
+class TestApproval(Base):
+    def test_read_only_blocks_writes_and_tests(self) -> None:
+        session = self.session(calls(PATCH, TEST), {"content": "non"}, flags=())
+        with mock.patch.object(tools_rw, "run_test") as run:
+            self.assertEqual(self.turn(session)[0], "final")
+        run.assert_not_called()
+        self.assertEqual(self.text(), "x = 1\ny = 1\n")
+        self.assertEqual([t["function"]["name"] for t in self.fake.payloads[0]["tools"]], ["Read", "Grep", "Glob"])
+        first, second, last = self.records()
+        for record in (first, second):
+            self.assertEqual((record["status"], record["approved"], record["approval_mode"]),
+                             ("blocked", False, "read-only"))
+        self.assertIs(last["needs_verification"], False)
+
+    def test_patch_needs_an_explicit_yes(self) -> None:
+        for reply, expected in (("n", "x = 1"), ("", "x = 1"), (EOFError, "x = 1"), ("y", "x = 2")):
+            with self.subTest(reply=reply):
+                self.turn(self.session(calls(PATCH), {"content": "fin"}), [reply])
+                self.assertTrue(self.text().startswith(expected))
+        self.assertIn("-x = 1", self.err.getvalue())  # le diff est montré avant la question
+        patches = [r for r in self.records() if r["tool_name"] == "ApplyPatch"]
+        self.assertEqual([(r["status"], r["approved"]) for r in patches], [("denied", False)] * 3 + [("ok", True)])
+
+    def test_yes_and_full_access_do_not_ask(self) -> None:
+        for flags in (("--approval-mode", "workspace-write", "--yes"), ("--approval-mode", "full-access")):
+            (self.root / "a.py").write_text("x = 1\n", encoding="utf-8")
+            self.turn(self.session(calls(PATCH), {"content": "fin"}, flags=flags))
+            self.assertEqual(self.text(), "x = 2\n")
+
+    def test_full_access_requires_allow_danger(self) -> None:
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+            cli.main(["--root", str(self.root), "--approval-mode", "full-access"])
+        self.assertEqual(stop.exception.code, 2)
+
+    def test_mode_command_cannot_reach_full_access(self) -> None:
+        session = self.session()
+        self.command(session, "/mode full-access")
+        self.assertEqual(session.mode, "workspace-write")
+        self.command(session, "/mode read-only")
+        self.assertEqual(session.mode, "read-only")
+
+    def test_terminal_escapes_are_neutralised(self) -> None:
+        self.assertEqual(cli.safe("a\x1b[2K\rb\u202e\n"), "a\\x1b[2K\\rb\\u202e\n")
+
+
+class TestPatch(Base):
+    def patch(self, args: dict, **kwargs: object) -> list[tools_rw.Change]:
+        return tools_rw.plan_patch(self.root, args, **kwargs)
+
+    def test_outside_symlinks_dotenv_git_and_logs_are_refused(self) -> None:
+        (self.root / "file_link").symlink_to(self.tmp / "secret.txt")
+        (self.root / "dir_link").symlink_to(self.tmp)
+        (self.root / ".env").write_text("K=1\n", encoding="utf-8")
+        (self.root / "env_link").symlink_to(self.root / ".env")
+        for path in ("file_link", "dir_link/secret.txt", "dir_link/new.txt", "../secret.txt", str(self.tmp / "x"),
+                     ".env", ".ENV", ".env.local", "sub/.env", "env_link", ".git/hooks/pre-commit", ".GIT/config"):
+            with self.subTest(path=path), self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+                self.patch({"path": path, "old": "", "new": "pwn"})
+        with self.assertRaisesRegex(tools_ro.ToolError, "refusé"):
+            self.patch({"diff": "--- a/file_link\n+++ b/file_link\n@@ -1 +1 @@\n-SECRET\n+pwn\n"})
+        with self.assertRaisesRegex(tools_ro.ToolError, "journal"):
+            self.patch({"path": "t.jsonl", "old": "", "new": "x"}, log_dir=self.root)
+        self.assertEqual((self.tmp / "secret.txt").read_text(encoding="utf-8"), "SECRET\n")
+        self.assertTrue(self.patch({"path": ".env", "old": "K=1", "new": "K=2"}, allow_dotenv=True))
+
+    def test_hardlink_to_outside_is_not_written_through(self) -> None:
+        os.link(self.tmp / "secret.txt", self.root / "hard")
+        tools_rw.apply_changes(self.root, self.patch({"path": "hard", "old": "SECRET", "new": "pwn"}), 1000)
+        self.assertEqual((self.tmp / "secret.txt").read_text(encoding="utf-8"), "SECRET\n")
+
+    def test_unified_diff_with_wrong_line_numbers_and_new_file(self) -> None:
+        diff = ("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n@@ -40,2 +40,2 @@\n x = 1\n-y = 1\n+y = 3\n"
+                "diff --git a/n/b.py b/n/b.py\nnew file mode 100644\n--- /dev/null\n+++ b/n/b.py\n@@ -0,0 +1 @@\n+z = 0\n")
+        report = tools_rw.apply_changes(self.root, self.patch({"diff": diff}), 4000)
+        self.assertEqual((self.text(), self.text("n/b.py")), ("x = 1\ny = 3\n", "z = 0\n"))
+        self.assertIn("?? n/b.py", report)  # vérification git après écriture
+
+    def test_ambiguous_or_unsupported_patches_change_nothing(self) -> None:
+        (self.root / "a.py").write_text("y\ny\n", encoding="utf-8")
+        for args in (
+            {"path": "a.py", "old": "y", "new": "z"},
+            {"diff": "--- a/a.py\n+++ b/a.py\n@@ -1 +1 @@\n-y\n+z\n"},
+            {"diff": "--- a/a.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-y\n"},
+            {"diff": "n'importe quoi"},
+            {"path": "a.py"},
+        ):
+            with self.subTest(args=args), self.assertRaises(tools_ro.ToolError):
+                self.patch(args)
+        self.assertEqual(self.text(), "y\ny\n")
+
+    def test_diff_lines_that_look_like_headers(self) -> None:
+        (self.root / "q.sql").write_text("-- a\nx\n", encoding="utf-8")
+        diff = "--- a/q.sql\n+++ b/q.sql\n@@ -1,2 +1,2 @@\n--- a\n+++ b\n x\n"
+        tools_rw.apply_changes(self.root, self.patch({"diff": diff}), 1000)
+        self.assertEqual(self.text("q.sql"), "++ b\nx\n")
+
+    def test_crlf_is_preserved(self) -> None:
+        (self.root / "w.txt").write_bytes(b"a\r\nb\r\n")
+        tools_rw.apply_changes(self.root, self.patch({"path": "w.txt", "old": "a\nb", "new": "a\nc"}), 1000)
+        self.assertEqual((self.root / "w.txt").read_bytes(), b"a\r\nc\r\n")
+
+
+class TestUndo(Base):
+    def test_undo_reverts_in_reverse_order_and_removes_created_files(self) -> None:
+        create = ("ApplyPatch", {"path": "new.py", "old": "", "new": "n\n"})
+        session = self.session(calls(PATCH, create), {"content": "fin"})
+        self.turn(session, ["y", "y"])
+        self.assertIn("new.py", self.command(session, "/undo"))
+        self.assertFalse((self.root / "new.py").exists())
+        self.command(session, "/undo")
+        self.assertEqual(self.text(), "x = 1\ny = 1\n")
+        self.assertIn("Rien à annuler", self.command(session, "/undo"))
+
+    def test_undo_does_not_overwrite_later_edits(self) -> None:
+        session = self.session(calls(PATCH), {"content": "fin"})
+        self.turn(session, ["y"])
+        (self.root / "a.py").write_text("travail de l'utilisateur\n", encoding="utf-8")
+        self.assertIn("refusée", self.command(session, "/undo"))
+        self.assertEqual(self.text(), "travail de l'utilisateur\n")
+
+
+    def test_patch_that_wrote_nothing_is_not_undoable(self) -> None:
+        session = self.session(calls(PATCH), {"content": "fin"})
+
+        def edit_then_approve() -> str:
+            (self.root / "a.py").write_text("x = 1  # édité pendant la question\n", encoding="utf-8")
+            return "y"
+
+        self.turn(session, edit_then_approve)
+        self.assertEqual((session.undo_stack, self.records()[0]["status"]), ([], "error"))
+
+
+class TestRunTest(Base):
+    def test_only_allowlisted_commands_inside_root(self) -> None:
+        allow = tools_rw.DEFAULT_ALLOWLIST
+        for command in ("python3 -c 'print(1)'", "bash -c ls", "python3 -m unittest discover -s ..",
+                        "python3 -m unittest discover -s /tmp", "python3 -m unittest discover -s/tmp",
+                        "python3 -m unittest --locals=1", "python3 -m unittest '", ""):
+            with self.subTest(command=command), self.assertRaises(tools_ro.ToolError):
+                tools_rw.plan_test(self.root, {"command": command}, allow)
+        command = {"command": "python3 -m unittest discover -s . -p 'test_*.py' -v"}
+        self.assertEqual(tools_rw.plan_test(self.root, command, allow)[-1], "-v")
+
+    def test_exit_code_output_and_log(self) -> None:
+        (self.root / "test_x.py").write_text(
+            "import unittest\nclass T(unittest.TestCase):\n    def test(self):\n        self.fail('raté')\n",
+            encoding="utf-8",
+        )
+        self.turn(self.session(calls(TEST), {"content": "fin"}), ["y"])
+        record = self.records()[0]
+        self.assertEqual((record["tool_name"], record["approved"], record["exit_code"], record["status"]),
+                         ("RunTest", True, 1, "ok"))
+        self.assertIn("raté", self.fake.payloads[1]["messages"][-1]["content"])
+
+    def test_timeout_and_truncation(self) -> None:
+        argv = ["python3", "-c", "import time; print('a' * 500, flush=True); time.sleep(30)"]
+        code, report = tools_rw.run_test(self.root, argv, timeout=1, max_chars=100)
+        self.assertIsNone(code)
+        self.assertIn("[début tronqué]", report)
+        self.assertLess(len(report), 300)
+
+
+class TestSession(Base):
+    def test_status(self) -> None:
+        out = self.command(self.session(flags=("--num-ctx", "2048")), "/status")
+        for expected in ("read-only", cli.compiler.MODEL, "abc (vérifié)", "num_ctx : 8192", str(self.log)):
+            self.assertIn(expected, out)
+
+    def test_diff_and_help(self) -> None:
+        session = self.session()
+        self.assertIn("?? a.py", self.command(session, "/diff"))
+        self.assertIn("/undo", self.command(session, "/help"))
+        with redirect_stdout(io.StringIO()):
+            self.assertFalse(session.command("/exit"))
+
+    def test_forced_final_needs_verification(self) -> None:
+        session = self.session(calls(("Glob", {"pattern": "*"})), {"content": "partiel"}, flags=("--max-steps", "2"))
+        self.assertEqual(self.turn(session), ("forced_final", "partiel"))
+        self.assertIs(self.records()[-1]["needs_verification"], True)
+        self.assertNotIn("tools", self.fake.payloads[1])
+        self.assertIs(self.fake.payloads[0]["truncate"], False)
+
+    def test_history_is_kept_between_turns(self) -> None:
+        session = self.session({"content": "un"}, {"content": "deux"})
+        self.turn(session)
+        self.turn(session)
+        self.assertEqual([m["role"] for m in self.fake.payloads[1]["messages"]],
+                         ["system", "user", "assistant", "user"])
+
+    def test_repl_survives_ctrl_c(self) -> None:
+        session = self.session()
+        session.send = mock.Mock(side_effect=[KeyboardInterrupt, {"content": "encore là"}])
+        out = io.StringIO()
+        with mock.patch("builtins.input", side_effect=["a", KeyboardInterrupt, "b", "/exit"]):
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                session.repl()
+        self.assertIn("encore là", out.getvalue())
+        self.assertEqual([r["status"] for r in self.records()], ["interrupted", "final"])
+
+    def test_prompt_mode(self) -> None:
+        out = io.StringIO()
+        with mock.patch("compile.chat", return_value={"content": "réponse"}):
+            with redirect_stdout(out), redirect_stderr(io.StringIO()):
+                code = cli.main(["--root", str(self.root), "--prompt", "q", "--digest", "",
+                                 "--log-dir", str(self.tmp / "logs2")])
+        self.assertEqual((code, out.getvalue()), (0, "réponse\n"))
+        self.assertEqual(len(list((self.tmp / "logs2").glob("cli-*.jsonl"))), 1)
+
+
+if __name__ == "__main__":
+    unittest.main()
