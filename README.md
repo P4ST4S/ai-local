@@ -1,215 +1,217 @@
 # ai-local
 
-Compilateur local de briefs de sous-agent, agent en lecture seule et CLI interactif (Ollama, bibliothèque standard Python). Sécurité : [docs/SECURITY.md](docs/SECURITY.md).
+Local sub-agent brief compiler, read-only agent and interactive CLI (Ollama, Python standard library). Security: [docs/SECURITY.md](docs/SECURITY.md).
 
-## Lancer l'agent
+The CLI messages and the model prompts are currently in French; strings quoted below are shown as the program prints them.
 
-`agent.py` exécute un brief avec les trois outils de lecture autorisés par son schéma (`Read`, `Grep`, `Glob`), confinés sous `--root`. `tools_ro.py` fournit en plus `Outline`, `Clock`, `EnvInfo` et `compress_output` (utilisés par `cli.py`).
+## Running the agent
+
+`agent.py` executes a brief with the three read tools allowed by its schema (`Read`, `Grep`, `Glob`), confined under `--root`. `tools_ro.py` also provides `Outline`, `Clock`, `EnvInfo` and `compress_output` (used by `cli.py`).
 
 ```bash
-python3 agent.py --root . "trouve où est lu le digest du modèle"
-python3 agent.py --root . --brief brief.json --num-ctx 8192   # brief déjà relu
+python3 agent.py --root . "find where the model digest is read"
+python3 agent.py --root . --brief brief.json --num-ctx 8192   # brief already reviewed
 ```
 
-`stdout` ne contient que la réponse finale ; `stderr` porte le brief, les warnings et la trace `[agent] {...}`.
+`stdout` contains only the final answer; `stderr` carries the brief, the warnings and the `[agent] {...}` trace.
 
-| Code | Sens |
+| Code | Meaning |
 | ---: | --- |
-| 0 | Réponse finale. Au dernier tour, les outils sont retirés pour forcer une réponse (`forced_final` dans la trace) : elle peut être incomplète |
-| 1 | Échec (compilation, brief invalide, erreur Ollama, réponse vide) |
-| 2 | Erreur d'usage |
-| 3 | Brief refusé par le lint (défaut) ; `--no-strict-lint` passe outre après relecture |
-| 4 | Arrêt sans réponse : `--max-steps` atteint (défaut 5, plafond 10) ou deux fois le même appel en échec |
+| 0 | Final answer. On the last turn, tools are withdrawn to force an answer (`forced_final` in the trace): it may be incomplete |
+| 1 | Failure (compilation, invalid brief, Ollama error, empty answer) |
+| 2 | Usage error |
+| 3 | Brief rejected by the lint (default); `--no-strict-lint` overrides this after review |
+| 4 | Stopped without an answer: `--max-steps` reached (default 5, cap 10) or the same failing call made twice |
 
-- **Contexte** : `num_ctx` = `--num-ctx`, sinon `max_ctx_hint` du brief relevé à 8192 au minimum (le compilateur propose parfois 2048, trop peu pour plusieurs tours), le tout plafonné à `--ctx-cap` (16384). Un dépassement produit une erreur explicite (`truncate: false`).
-- **Lint** : un mot de la demande peut être un nom de code (`truncate`, `delete`) et déclencher un faux positif.
-- **Journal** : `logs/agent-<horodatage>.jsonl`, une ligne par appel d'outil et par arrêt. Les arguments (abrégés à 300 car.) et le message d'erreur (≤ 200 car. en cas d'échec ou de blocage) sont écrits ; la sortie réussie n'y figure pas (seulement `output_chars`).
-- **Limites** : la sandbox borne les chemins et refuse les liens symboliques ainsi que `.env` et `.env.*` (insensible à la casse), y compris dans `agent.py`. Un secret présent dans tout autre fichier sous `--root` reste toutefois lisible. La réponse vient d'un modèle non fiable : vérifier les `fichier:ligne`.
+- **Context**: `num_ctx` = `--num-ctx`, otherwise the brief's `max_ctx_hint` raised to at least 8192 (the compiler sometimes suggests 2048, too little for several turns), all capped at `--ctx-cap` (16384). Exceeding it produces an explicit error (`truncate: false`).
+- **Lint**: a word in the request may be a code identifier (`truncate`, `delete`) and trigger a false positive.
+- **Log**: `logs/agent-<timestamp>.jsonl`, one line per tool call and per stop. Arguments (shortened to 300 chars) and the error message (≤ 200 chars on failure or block) are written; successful output is not (only `output_chars`).
+- **Limits**: the sandbox bounds paths and rejects symbolic links as well as `.env` and `.env.*` (case-insensitive), including in `agent.py`. A secret in any other file under `--root` remains readable. The answer comes from an untrusted model: check the `file:line` references.
 
-## Harness CLI
+## CLI harness
 
-`harness.py` est le point d'entrée quotidien : il lance `agent.py` (qui compile le brief via `compile.py`), lit le journal du run et vérifie les citations.
+`harness.py` is the everyday entry point: it runs `agent.py` (which compiles the brief through `compile.py`), reads the run log and checks the citations.
 
 ```bash
-python3 harness.py ask "où est vérifié le digest du modèle ?"
-python3 harness.py ask --brief brief.json --root ../projet --max-steps 8
-python3 harness.py ask "..." --no-think --json      # sortie machine (scripts, Claude Code)
+python3 harness.py ask "where is the model digest verified?"
+python3 harness.py ask --brief brief.json --root ../project --max-steps 8
+python3 harness.py ask "..." --no-think --json      # machine-readable output (scripts, Claude Code)
 ```
 
-Flags : `--root` (défaut `.`), `--brief` (à la place de la demande), `--no-think`, `--strict-lint`, `--num-ctx`, `--max-steps`, `--json`.
+Flags: `--root` (default `.`), `--brief` (instead of the request), `--no-think`, `--strict-lint`, `--num-ctx`, `--max-steps`, `--json`.
 
-Le rapport va sur `stdout` ; le `stderr` de l'agent (brief, warnings, digest) est relayé tel quel. Avec `--json` :
+The report goes to `stdout`; the agent's `stderr` (brief, warnings, digest) is relayed as is. With `--json`:
 
-| Champ | Contenu |
+| Field | Content |
 | --- | --- |
-| `status` | `completed`, `forced_final`, `max_steps`, `empty_answer`, `model_error`, `repeated_error`, `lint_refused` ou `error` (arrêt avant la boucle) |
-| `needs_verification` | `true` dès que `status` diffère de `completed` |
-| `turns`, `log` | tours de modèle et journal du run |
-| `answer` | réponse finale (vide en cas d'échec) |
-| `verified_refs`, `unverified_refs` | citations `fichier:ligne` de la réponse, sans effet sur le code de sortie |
-| `warnings`, `error`, `exit_code` | warnings de lint et de digest, cause de l'échec, code d'`agent.py` |
+| `status` | `completed`, `forced_final`, `max_steps`, `empty_answer`, `model_error`, `repeated_error`, `lint_refused` or `error` (stopped before the loop) |
+| `needs_verification` | `true` whenever `status` is not `completed` |
+| `turns`, `log` | model turns and run log |
+| `answer` | final answer (empty on failure) |
+| `verified_refs`, `unverified_refs` | `file:line` citations in the answer, with no effect on the exit code |
+| `warnings`, `error`, `exit_code` | lint and digest warnings, cause of the failure, `agent.py` exit code |
 
-- **Citations** : « vérifiée » veut dire que le fichier existe sous `--root` et que la ligne est dans ses bornes, **pas** que l'affirmation est vraie. Un chemin incomplet (`a.py` pour `src/a.py`), un fichier binaire ou de plus de 1 Mo sort en non vérifié. Seule la forme `chemin:ligne` ou `chemin:début-fin`, sans espace, est reconnue.
-- **`completed`** n'est pas une preuve d'exactitude non plus : la réponse vient d'un modèle non fiable.
-- **Lint** : contrairement à `agent.py`, le harness n'est pas strict par défaut ; les warnings sont signalés et l'agent (lecture seule) s'exécute. `--strict-lint` refuse le brief (code 3).
+- **Citations**: "verified" means that the file exists under `--root` and that the line is within its bounds, **not** that the claim is true. An incomplete path (`a.py` for `src/a.py`), a binary file or a file over 1 MB is reported as unverified. Only the `path:line` or `path:start-end` form, without spaces, is recognised.
+- **`completed`** is no proof of accuracy either: the answer comes from an untrusted model.
+- **Lint**: unlike `agent.py`, the harness is not strict by default; warnings are reported and the (read-only) agent runs. `--strict-lint` rejects the brief (code 3).
 
-## CLI interactif
+## Interactive CLI
 
-`cli.py` est un REPL agentique : il lit, et selon le mode d'approbation modifie et teste le code sous `--root`. Il ne compile pas de brief (le contrat du brief est en lecture seule) : il réutilise le transport Ollama et la vérification du digest de `compile.py`, les outils de `tools_ro.py` et le journal d'`agent.py`.
+`cli.py` is an agentic REPL: it reads and, depending on the approval mode, edits and tests the code under `--root`. It does not compile a brief (the brief contract is read-only): it reuses the Ollama transport and digest verification from `compile.py`, the tools from `tools_ro.py` and the log from `agent.py`.
 
 ```bash
-python3 cli.py                                              # lecture seule sur le répertoire courant
-python3 cli.py --root ../projet --approval-mode workspace-write
-python3 cli.py --prompt "où est lu le digest ?"             # un seul tour, pour les scripts
+python3 cli.py                                              # read-only on the current directory
+python3 cli.py --root ../project --approval-mode workspace-write
+python3 cli.py --prompt "where is the digest read?"         # single turn, for scripts
 ```
 
-| `--approval-mode` | Outils | Confirmation |
+| `--approval-mode` | Tools | Confirmation |
 | --- | --- | --- |
-| `read-only` (défaut) | `Read`, `Grep`, `Glob`, `Outline`, `Clock`, `EnvInfo`, `GitInspect`, `TaskState`, `MemoryRead`, `MemoryAppend`, `DelegateSubagent` (`TaskState` et `MemoryAppend` en mémoire seulement) | — |
-| `workspace-write` | + `ApplyPatch`, `RunTest`, et `McpCall` si `--mcp-config` est fourni ; `TaskState` et `MemoryAppend` persistent dans `.ai-local/` | `[y/N]` à chaque appel de `ApplyPatch`, `RunTest`, `McpCall` et `MemoryAppend`, sauf `--yes` |
-| `full-access` (exige `--allow-danger`) | les mêmes | aucune ; les bornes ci-dessous restent actives |
+| `read-only` (default) | `Read`, `Grep`, `Glob`, `Outline`, `Clock`, `EnvInfo`, `GitInspect`, `TaskState`, `MemoryRead`, `MemoryAppend`, `DelegateSubagent` (`TaskState` and `MemoryAppend` in memory only) | — |
+| `workspace-write` | + `ApplyPatch`, `RunTest`, and `McpCall` if `--mcp-config` is given; `TaskState` and `MemoryAppend` persist in `.ai-local/` | `[y/N]` on every `ApplyPatch`, `RunTest`, `McpCall` and `MemoryAppend` call, unless `--yes` |
+| `full-access` (requires `--allow-danger`) | the same | none; the bounds below still apply |
 
-Commandes : `/help`, `/run <demande>`, `/agent <demande>`, `/mode <read-only|workspace-write>`, `/status`, `/diff`, `/undo`, `/clear`, `/exit`. `Ctrl+C` annule le tour en cours sans fermer la session.
+Commands: `/help`, `/run <request>`, `/agent <request>`, `/mode <read-only|workspace-write>`, `/status`, `/diff`, `/undo`, `/clear`, `/exit`. `Ctrl+C` cancels the current turn without closing the session.
 
-Autres flags : `--allow-dotenv` (écriture `.env*` via `ApplyPatch` uniquement, la lecture reste refusée), `--allow-test CMD` (répétable), `--test-timeout` (60 s, utilisé aussi par `McpCall`), `--max-steps` (8, plafond 10), `--num-ctx` (16384, plancher 8192), `--think` / `--no-think` (mutuellement exclusifs), `--digest`, `--no-color`, `--no-splash`, `--mcp-config FILE`, `--log-dir`.
+Other flags: `--allow-dotenv` (writing `.env*` through `ApplyPatch` only, reading remains refused), `--allow-test CMD` (repeatable), `--test-timeout` (60 s, also used by `McpCall`), `--max-steps` (8, cap 10), `--num-ctx` (16384, floor 8192), `--think` / `--no-think` (mutually exclusive), `--digest`, `--no-color`, `--no-splash`, `--mcp-config FILE`, `--log-dir`.
 
-Exemple de fichier `--mcp-config` (obligatoirement **hors** de `--root`, noms et outils explicites sans `*`, aucune clé supplémentaire) :
+Example `--mcp-config` file (must be **outside** `--root`, explicit names and tools without `*`, no extra keys):
 
 ```json
 {
   "servers": {
-    "mon-serveur": {
-      "command": ["python3", "/chemin/absolu/serveur_mcp.py"],
-      "tools": ["outil_autorise"]
+    "my-server": {
+      "command": ["python3", "/absolute/path/mcp_server.py"],
+      "tools": ["allowed_tool"]
     }
   }
 }
 ```
 
-### Outils
+### Tools
 
-| Outil | Rôle | Droit requis |
+| Tool | Role | Required permission |
 | --- | --- | --- |
-| `Read` | Lit un fichier texte sous `--root` (`path`, `offset`, `limit`) ou un journal compressé de session | aucun (`read-only`) |
-| `Grep` | Cherche une regex Python (repli texte littéral) sous `path` ; délai 5 s, 100 résultats max | aucun (`read-only`) |
-| `Glob` | Liste les fichiers selon un motif sous `path` ; délai 5 s | aucun (`read-only`) |
-| `Outline` | Structure `.py`, `.ts`, `.tsx`, `.js`, `.jsx` (`ast` Python, regex JS/TS) ; délai 5 s | aucun (`read-only`) |
-| `Clock` | Date/heure locales ISO (décalage UTC + jour en français) | aucun (`read-only`) |
-| `EnvInfo` | OS, architecture, Python, racine, mode, modèle, branche git | aucun (`read-only`) |
-| `GitInspect` | Git en lecture fixe (`status`, `diff --stat`, `log -n 5 --oneline`) | aucun (`read-only`) |
-| `TaskState` | Tâches locales (`list`, `add`, `update`) | `read-only` (mémoire) / écriture (`.ai-local/tasks.json`) |
-| `MemoryRead` | Lit les notes locales (marquées comme données non vérifiées) | aucun (`read-only`) |
-| `MemoryAppend` | Ajoute une note datée (filtre anti-secret) | `read-only` (mémoire) / écriture + `[y/N]` sauf `--yes` |
-| `DelegateSubagent` | Délègue une recherche en lecture seule à un sous-agent isolé | aucun (`read-only`) |
-| `ApplyPatch` | Crée/modifie des fichiers sous `--root` (`path`+`old`+`new` ou `diff` unifié) | `workspace-write` + `[y/N]` sauf `--yes` / `full-access` |
-| `RunTest` | Lance une commande de test allowlistée sans shell | `workspace-write` + `[y/N]` sauf `--yes` / `full-access` |
-| `McpCall` | Appelle un outil MCP explicite d'un serveur stdio configuré | `--mcp-config` + `workspace-write` + `[y/N]` sauf `--yes` / `full-access` |
+| `Read` | Reads a text file under `--root` (`path`, `offset`, `limit`) or a compressed session log | none (`read-only`) |
+| `Grep` | Searches for a Python regex (falls back to literal text) under `path`; 5 s timeout, 100 results max | none (`read-only`) |
+| `Glob` | Lists files matching a pattern under `path`; 5 s timeout | none (`read-only`) |
+| `Outline` | Structure of `.py`, `.ts`, `.tsx`, `.js`, `.jsx` files (Python `ast`, JS/TS regex); 5 s timeout | none (`read-only`) |
+| `Clock` | Local ISO date/time (UTC offset + day name in French) | none (`read-only`) |
+| `EnvInfo` | OS, architecture, Python, root, mode, model, git branch | none (`read-only`) |
+| `GitInspect` | Fixed read-only Git commands (`status`, `diff --stat`, `log -n 5 --oneline`) | none (`read-only`) |
+| `TaskState` | Local tasks (`list`, `add`, `update`) | `read-only` (memory) / write (`.ai-local/tasks.json`) |
+| `MemoryRead` | Reads local notes (marked as unverified data) | none (`read-only`) |
+| `MemoryAppend` | Adds a dated note (secret filter) | `read-only` (memory) / write + `[y/N]` unless `--yes` |
+| `DelegateSubagent` | Delegates a read-only search to an isolated sub-agent | none (`read-only`) |
+| `ApplyPatch` | Creates/edits files under `--root` (`path`+`old`+`new` or unified `diff`) | `workspace-write` + `[y/N]` unless `--yes` / `full-access` |
+| `RunTest` | Runs an allowlisted test command without a shell | `workspace-write` + `[y/N]` unless `--yes` / `full-access` |
+| `McpCall` | Calls an explicit MCP tool on a configured stdio server | `--mcp-config` + `workspace-write` + `[y/N]` unless `--yes` / `full-access` |
 
-### Routage conversationnel et garde-fous
+### Conversational routing and guardrails
 
-- **Fast-path chat** : un message entièrement composé de salutations ou formules courtes (`hello`, `bonjour`, `merci`, `ok`, `d'accord`, `?`...) part en un seul appel sans `tools` et avec `think: false` (tout appel d'outil spontané est ignoré). `--think` réactive le raisonnement en chat ; hors chat, `think` reste `true` sauf `--no-think`.
-- **Fast-path `Clock` / `EnvInfo`** : une question courte sur l'heure/date (`quelle heure`, `quel jour`, `quelle date`, `what time is it`…) ou l'environnement (`quel os`, `version de python`, `quel modèle`, `quel dossier`, `environnement`…) appelle directement `tools_ro.clock()` ou `EnvInfo`, puis effectue un seul appel sans `tools` contraint à ces seules données.
-- **`/run <demande>` et `/agent <demande>`** : synonymes qui forcent la boucle agentique complète même pour une salutation ou une question horloge/environnement ; le préfixe est retiré avant l'envoi et dans l'historique (REPL et `--prompt`).
-- **Exclusions par défaut** : `.git`, `.venv`, `node_modules`, `__pycache__`, `logs`, `.agy-sdd`, `bench` et `.ai-local` sont ignorés par défaut par `Grep`, `Glob` et `Outline`, sauf ciblage explicite (`path` ou segment de motif `Glob`). `Read` explicite reste possible sur ces dossiers, mais `.env`, `.env.*` (insensible à la casse) et les liens symboliques sont toujours refusés ou ignorés en lecture.
-- **Règle d'ancrage** : le prompt système impose que la date courante, l'environnement et l'état du dépôt viennent uniquement de `Clock`, `EnvInfo` et `GitInspect`, et que `bench/` et `logs/` sont des archives. En `post_tool`, toute sortie de `Read`/`Grep`/`Glob`/`Outline` ciblant `bench/` ou `logs/` à la racine (hors journaux compressés de la session) est préfixée par `[archive : jamais une source d'état courant ou temporel]`.
-- **Garde-fou `Read`** : deux `Read` consécutifs introuvables dans le même dossier résolu (même identiques, ou séparés par un `Grep`/`Glob`) forcent l'étape suivante en synthèse sans outils (`forced_final`), sauf si `--max-steps` est déjà atteint.
+- **Chat fast path**: a message made up entirely of greetings or short phrases (`hello`, `bonjour`, `merci`, `ok`, `d'accord`, `?`...) goes out as a single call without `tools` and with `think: false` (any spontaneous tool call is ignored). `--think` re-enables reasoning in chat; outside chat, `think` stays `true` unless `--no-think`.
+- **`Clock` / `EnvInfo` fast path**: a short question about the time/date (`quelle heure`, `quel jour`, `quelle date`, `what time is it`…) or the environment (`quel os`, `version de python`, `quel modèle`, `quel dossier`, `environnement`…) calls `tools_ro.clock()` or `EnvInfo` directly, then makes a single call without `tools`, constrained to that data alone.
+- **`/run <request>` and `/agent <request>`**: synonyms that force the full agentic loop even for a greeting or a clock/environment question; the prefix is removed before sending and from the history (REPL and `--prompt`).
+- **Default exclusions**: `.git`, `.venv`, `node_modules`, `__pycache__`, `logs`, `.agy-sdd`, `bench` and `.ai-local` are skipped by default by `Grep`, `Glob` and `Outline`, unless explicitly targeted (`path` or a `Glob` pattern segment). An explicit `Read` is still possible in these folders, but `.env`, `.env.*` (case-insensitive) and symbolic links are always refused or skipped when reading.
+- **Grounding rule**: the system prompt requires the current date, the environment and the repository state to come only from `Clock`, `EnvInfo` and `GitInspect`, and states that `bench/` and `logs/` are archives. In `post_tool`, any `Read`/`Grep`/`Glob`/`Outline` output targeting `bench/` or `logs/` at the root (except the session's compressed logs) is prefixed with `[archive : jamais une source d'état courant ou temporel]` ("archive: never a source of current or temporal state").
+- **`Read` guardrail**: two consecutive not-found `Read` calls in the same resolved folder (even identical, or separated by a `Grep`/`Glob`) force the next step into a tool-free synthesis (`forced_final`), unless `--max-steps` has already been reached.
 
-### Hooks `pre_tool` / `post_tool` et compression
+### `pre_tool` / `post_tool` hooks and compression
 
-- **`pre_tool`** : exécuté avant chaque outil dans `Session.call`. Bloque `McpCall` sans `--mcp-config`, les outils d'écriture en `read-only`, tout outil absent de l'allowlist et les arguments non-objet ; valide tout argument `path` via `tools_ro.resolve_safe` (hors journal compressé enregistré pour `Read`, et avec `allow_dotenv=True` uniquement pour `ApplyPatch` + `--allow-dotenv`).
-- **`post_tool`** : exécuté après chaque appel d'outil dans la boucle. Compresse la sortie (sauf `Read`), ajoute le préfixe d'archive sur `bench/` et `logs/`, affiche la sortie d'un `RunTest` approuvé sur `stderr`, puis écrit la trace JSONL.
-- **Compression (`tools_ro.compress_output` / `CompressOutput`, hook interne non exposé comme outil)** : si la sortie dépasse **120 lignes** ou **16 000 caractères** (`num_ctx` s'il est plus petit), la sortie brute intégrale est écrite dans `<log_dir>/<journal_sans_suffixe>/<NNN>-<outil>.log` en mode **`0600`** (lisible ensuite par `Read` avec `offset`/`limit` pendant la session, hors symlinks). Contrairement au journal JSONL, ces fichiers `.log` contiennent la sortie brute complète. Le résumé envoyé au modèle garde l'en-tête, les **20** premières lignes, jusqu'à **20** lignes d'erreur (`error|fail|traceback|exception|erreur|échec`) et les **30** dernières lignes (chaque ligne tronquée à **300** car., total borné à **8 000** car.). Pour `RunTest`, le journal garde au plus les 450 000 derniers caractères de chaque flux.
+- **`pre_tool`**: runs before each tool in `Session.call`. Blocks `McpCall` without `--mcp-config`, write tools in `read-only`, any tool missing from the allowlist and non-object arguments; validates every `path` argument through `tools_ro.resolve_safe` (except a compressed log registered for `Read`, and with `allow_dotenv=True` only for `ApplyPatch` + `--allow-dotenv`).
+- **`post_tool`**: runs after each tool call in the loop. Compresses the output (except `Read`), adds the archive prefix on `bench/` and `logs/`, shows the output of an approved `RunTest` on `stderr`, then writes the JSONL trace.
+- **Compression (`tools_ro.compress_output` / `CompressOutput`, internal hook not exposed as a tool)**: if the output exceeds **120 lines** or **16,000 characters** (`num_ctx` if smaller), the full raw output is written to `<log_dir>/<log_name_without_suffix>/<NNN>-<tool>.log` with mode **`0600`** (then readable by `Read` with `offset`/`limit` during the session, symlinks excluded). Unlike the JSONL log, these `.log` files contain the complete raw output. The summary sent to the model keeps the header, the first **20** lines, up to **20** error lines (`error|fail|traceback|exception|erreur|échec`) and the last **30** lines (each line truncated to **300** chars, total capped at **8,000** chars). For `RunTest`, the log keeps at most the last 450,000 characters of each stream.
 
-### Persistance d'état, sous-agent et `McpCall`
+### State persistence, sub-agent and `McpCall`
 
-- **État local (`.ai-local/`)** : `tasks.json` (max **30** tâches, titre 1 à **200** car., statuts `todo`/`doing`/`done` ; la plus ancienne `done` est purgée au-delà) et `memory.md` (max **50** notes datées, texte 1 à **300** car., les plus anciennes sont supprimées). En `read-only`, les écritures restent en mémoire de session (les fichiers existants sont lus sans rien créer). Les notes prises en `read-only` ne partent sur disque qu'avec une note confirmée ensuite, et la question les affiche. Hors `read-only`, la persistance crée `.ai-local/.gitignore` (`*`) par écriture atomique ; les liens symboliques et fichiers corrompus sont refusés. `MemoryRead` préfixe toujours les notes comme données non vérifiées. `looks_secret` refuse les titres/notes ressemblant à un secret.
-- **Sous-agent (`DelegateSubagent`)** : au plus **2** délégations par tour, `task` non vide de **1 à 2 000** caractères, `max_steps` défaut **3** (borné à **1..4**), historique vide, prompt système de lecture seule avec règle d'ancrage, outils limités à `Read`, `Grep`, `Glob`, `Outline`, `GitInspect` (pas de récursion ni d'écriture). Les traces JSONL portent `"subagent": true`.
-- **Limites de `McpCall`** : le processus serveur s'exécute **avec les droits de l'utilisateur** (aucune sandbox OS) ; **seul son environnement est réduit** à `PATH`, `HOME`, `LANG`, `TMPDIR`. Transport **stdio uniquement** (`shell=False`, `stderr` ignoré, un processus par appel tué par `SIGKILL` du groupe en fin d'appel ou à expiration de `--test-timeout`). Deux époques de protocole : tentative `2026-07-28` (`server/discover`, délai plafonné à `min(3 s, timeout / 3)`), puis repli `2025-11-25` (`initialize` + `notifications/initialized`). Réponse lue jusqu'à **4 Mo** (blocs `text` uniquement), erreurs tronquées à **500** car.
+- **Local state (`.ai-local/`)**: `tasks.json` (max **30** tasks, title of 1 to **200** chars, statuses `todo`/`doing`/`done`; beyond that, the oldest `done` task is purged) and `memory.md` (max **50** dated notes, text of 1 to **300** chars, oldest removed first). In `read-only`, writes stay in session memory (existing files are read without creating anything). Notes taken in `read-only` only reach the disk along with a note confirmed later, and the confirmation prompt shows them. Outside `read-only`, persistence creates `.ai-local/.gitignore` (`*`) through an atomic write; symbolic links and corrupted files are rejected. `MemoryRead` always prefixes notes as unverified data. `looks_secret` rejects titles/notes that look like a secret.
+- **Sub-agent (`DelegateSubagent`)**: at most **2** delegations per turn, non-empty `task` of **1 to 2,000** characters, `max_steps` default **3** (bounded to **1..4**), empty history, read-only system prompt with the grounding rule, tools limited to `Read`, `Grep`, `Glob`, `Outline`, `GitInspect` (no recursion, no writes). JSONL traces carry `"subagent": true`.
+- **`McpCall` limits**: the server process runs **with the user's permissions** (no OS sandbox); **only its environment is reduced** to `PATH`, `HOME`, `LANG`, `TMPDIR`. **stdio transport only** (`shell=False`, `stderr` ignored, one process per call, killed by a group `SIGKILL` at the end of the call or when `--test-timeout` expires). Two protocol eras: `2026-07-28` is tried first (`server/discover`, timeout capped at `min(3 s, timeout / 3)`), then `2025-11-25` as a fallback (`initialize` + `notifications/initialized`). Responses are read up to **4 MB** (`text` blocks only), errors truncated to **500** chars.
 
 ### Terminal
 
-- **Propositions** : en TTY couleur avec `prompt_toolkit` (dépendance facultative :
-  `python3 -m venv .venv && .venv/bin/pip install prompt_toolkit`, puis `.venv/bin/python cli.py`), taper `/` ouvre un
-  menu déroulant (6 lignes max) juste sous la saisie (`↑`/`↓` déplacent la sélection en boucle, `Tab` complète sans
-  valider, `Entrée` valide — ou ajoute une espace pour `/run`, `/agent`, `/mode`, ouvrant le sous-menu des modes —,
-  `Échap` ferme le menu). Menu fermé, `↑`/`↓` rappellent l'historique de session. Avec `NO_COLOR`, `--no-color`,
-  `TERM=dumb`, hors TTY ou sans `prompt_toolkit`, repli sur `input()` (`Tab` via `readline` et `/` ou commande
-  partielle suivi d'`Entrée`, sans rien exécuter).
-- **Couleurs** : désactivées par `NO_COLOR` (même vide), `--no-color`, `TERM=dumb` ou une sortie qui n'est pas un TTY, chaque flux étant évalué séparément (également pour `harness.py`).
-- **Rendu Markdown** : les réponses finales de `cli.py` sur `stdout` (REPL et `--prompt`) sont formatées en ANSI sobre (gras, italique, code inline, titres, puces, blocs clôturés) lorsque la couleur est active ; hors TTY, avec `NO_COLOR`, `--no-color` ou `TERM=dumb`, le texte brut est affiché tel quel (le journal JSONL garde toujours le Markdown brut).
-- **Logo de démarrage** : affiché sur `stdout` avant l'animation de démarrage en REPL interactif couleur (`stdin` et `stdout` TTY, largeur de terminal > 40 colonnes), avec un dégradé violet truecolor (`COLORTERM=truecolor` ou `24bit`) ou 256 couleurs. Désactivé par `--no-splash`, `--no-color`, `NO_COLOR`, `TERM=dumb`, `--prompt` ou hors TTY ; indépendant de `--digest` et `stderr`.
-- **Animation de démarrage** : affichée entre 0,4 et 0,8 s pendant la vérification d'Ollama et du digest. Si la vérification est plus longue, elle continue en arrière-plan et son avertissement s'affiche avant le prompt suivant. `--no-splash` la désactive ; elle n'apparaît jamais avec `--prompt`, un `--digest` vide ou sans TTY (la vérification est alors synchrone).
-- **Animation de réflexion** : affichée sur `stderr` (temps écoulé, étape en mode agent), puis effacée en fin d'appel ;
-  désactivée par `--no-splash`, `--no-color`, `NO_COLOR` ou hors TTY.
+- **Suggestions**: in a colour TTY with `prompt_toolkit` (optional dependency:
+  `python3 -m venv .venv && .venv/bin/pip install prompt_toolkit`, then `.venv/bin/python cli.py`), typing `/` opens a
+  drop-down menu (6 rows max) just below the input (`↑`/`↓` move the selection and wrap around, `Tab` completes without
+  submitting, `Enter` submits — or adds a space for `/run`, `/agent`, `/mode`, opening the mode submenu —,
+  `Esc` closes the menu). With the menu closed, `↑`/`↓` recall the session history. With `NO_COLOR`, `--no-color`,
+  `TERM=dumb`, outside a TTY or without `prompt_toolkit`, it falls back to `input()` (`Tab` through `readline`, and `/`
+  or a partial command followed by `Enter`, without running anything).
+- **Colours**: disabled by `NO_COLOR` (even empty), `--no-color`, `TERM=dumb` or an output that is not a TTY, each stream being evaluated separately (also for `harness.py`).
+- **Markdown rendering**: `cli.py` final answers on `stdout` (REPL and `--prompt`) are formatted with understated ANSI (bold, italic, inline code, headings, bullets, fenced blocks) when colour is active; outside a TTY, or with `NO_COLOR`, `--no-color` or `TERM=dumb`, the raw text is printed as is (the JSONL log always keeps the raw Markdown).
+- **Startup logo**: shown on `stdout` before the startup animation in an interactive colour REPL (`stdin` and `stdout` TTYs, terminal wider than 40 columns), with a purple gradient in truecolor (`COLORTERM=truecolor` or `24bit`) or 256 colours. Disabled by `--no-splash`, `--no-color`, `NO_COLOR`, `TERM=dumb`, `--prompt` or outside a TTY; independent of `--digest` and `stderr`.
+- **Startup animation**: shown for 0.4 to 0.8 s while Ollama and the digest are checked. If the check takes longer, it continues in the background and its warning appears before the next prompt. `--no-splash` disables it; it never appears with `--prompt`, an empty `--digest` or without a TTY (the check is then synchronous).
+- **Thinking animation**: shown on `stderr` (elapsed time, step number in agent mode), then cleared at the end of the call;
+  disabled by `--no-splash`, `--no-color`, `NO_COLOR` or outside a TTY.
 
-### Bornes des outils d'écriture
+### Write tool bounds
 
-- **`ApplyPatch`** : `path` + `old` + `new` (`old` présent exactement une fois ; vide pour créer un fichier) ou `diff` unifié (les numéros de ligne des `@@` sont ignorés, le contexte doit être unique). Refus : hors de `--root` (symlinks compris), `.git/`, `.ai-local/`, `.env` et `.env.*` sauf `--allow-dotenv`, journaux de session. Ni suppression ni renommage. Le diff affiché avant confirmation est celui qui sera écrit ; après écriture, le fichier est relu puis passé à `git status` / `git diff`.
-- **`RunTest`** : la commande doit commencer par `python3 -m unittest` (ou un préfixe `--allow-test`), suivi de drapeaux simples et de chemins sous `--root`. Pas de shell, délai strict (le groupe de processus est tué), sorties tronquées à la fin.
-- **`/undo`** : annule les patchs de la session un par un ; refuse si le fichier a changé depuis. Il n'annule pas les effets d'un test. La pile est perdue à la sortie.
+- **`ApplyPatch`**: `path` + `old` + `new` (`old` present exactly once; empty to create a file) or a unified `diff` (`@@` line numbers are ignored, the context must be unique). Rejected: outside `--root` (symlinks included), `.git/`, `.ai-local/`, `.env` and `.env.*` unless `--allow-dotenv`, session logs. No deletion or renaming. The diff shown before confirmation is the one that will be written; after writing, the file is read back, then passed to `git status` / `git diff`.
+- **`RunTest`**: the command must start with `python3 -m unittest` (or an `--allow-test` prefix), followed by simple flags and paths under `--root`. No shell, strict timeout (the process group is killed), outputs truncated to their tail.
+- **`/undo`**: reverts the session's patches one by one; refuses if the file has changed since. It does not undo the effects of a test. The stack is lost on exit.
 
-### Ce que ces bornes ne protègent pas
+### What these bounds do not protect against
 
-- **Lancer un test, c'est exécuter du code**, y compris celui qu'`ApplyPatch` vient d'écrire, avec vos droits (réseau, fichiers hors `--root`). L'allowlist borne la commande, pas ce que le code fait. Avec `--yes` ou `full-access`, un modèle non fiable peut donc exécuter n'importe quoi : à réserver à un environnement jetable.
-- `.env` et `.env.*` (ainsi que les liens symboliques) sont refusés en lecture sous `--root`, **mais** un secret stocké dans tout autre fichier sous `--root` reste lisible par les outils de lecture.
-- La détection de secrets (`looks_secret`) est une **heuristique** par regex (clés privées PEM, `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox[bp]-`, `Bearer`, JWT, affectations `password`/`secret`/`token`/`api_key`…) : elle comporte des faux négatifs et des faux positifs.
-- Un serveur MCP lancé par `McpCall` s'exécute aussi avec vos droits (seul son environnement est réduit).
+- **Running a test means executing code**, including code `ApplyPatch` has just written, with your permissions (network, files outside `--root`). The allowlist bounds the command, not what the code does. With `--yes` or `full-access`, an untrusted model can therefore execute anything: keep these for a disposable environment.
+- `.env` and `.env.*` (as well as symbolic links) are refused when reading under `--root`, **but** a secret stored in any other file under `--root` remains readable by the read tools.
+- Secret detection (`looks_secret`) is a regex **heuristic** (PEM private keys, `sk-`, `ghp_`, `github_pat_`, `AKIA`, `xox[bp]-`, `Bearer`, JWT, `password`/`secret`/`token`/`api_key` assignments…): it has false negatives and false positives.
+- An MCP server launched by `McpCall` also runs with your permissions (only its environment is reduced).
 
-### Session et journal
+### Session and log
 
-- Entre deux demandes, seuls la demande et la réponse sont gardées (pas les sorties d'outils). Si le contexte sature (`truncate: false`), utiliser `/clear`.
-- Chaque tour affiche `[cli] {...}` sur `stderr` ; `needs_verification` vaut `true` dès que l'arrêt n'est pas une réponse finale normale (`forced_final`, `max_steps`, erreur, interruption).
-- `logs/cli-<horodatage>.jsonl` : une ligne par appel d'outil, `/undo` et fin de tour, avec `approval_mode`, `tool_name`, `approved`, `exit_code`, `status`. Les arguments abrégés (remplacés par `[masqué]` si `looks_secret`) et le champ `error` (≤ 200 car. sur `blocked`, `error` ou `model_error`, jamais la sortie d'un `RunTest` ni le détail d'une erreur `McpCall` ou `DelegateSubagent`) sont écrits ; la sortie réussie n'est pas dans le JSONL (seulement `output_chars`). **En revanche**, les fichiers de compression `<log_dir>/<journal_sans_suffixe>/<NNN>-<outil>.log` (mode `0600`) contiennent les sorties brutes intégrales.
-- `--prompt` : codes de sortie d'`agent.py` (0, 1, 2, 4), plus 130 sur `Ctrl+C`. Sans `--yes`, la confirmation est lue sur `stdin` ; fin de flux = refus.
+- Between two requests, only the request and the answer are kept (not the tool outputs). If the context fills up (`truncate: false`), use `/clear`.
+- Each turn prints `[cli] {...}` on `stderr`; `needs_verification` is `true` whenever the stop is not a normal final answer (`forced_final`, `max_steps`, error, interruption).
+- `logs/cli-<timestamp>.jsonl`: one line per tool call, `/undo` and end of turn, with `approval_mode`, `tool_name`, `approved`, `exit_code`, `status`. Shortened arguments (replaced with `[masqué]`, "masked", if `looks_secret`) and the `error` field (≤ 200 chars on `blocked`, `error` or `model_error`, never the output of a `RunTest` nor the details of a `McpCall` or `DelegateSubagent` error) are written; successful output is not in the JSONL (only `output_chars`). **However**, the compression files `<log_dir>/<log_name_without_suffix>/<NNN>-<tool>.log` (mode `0600`) contain the full raw outputs.
+- `--prompt`: `agent.py` exit codes (0, 1, 2, 4), plus 130 on `Ctrl+C`. Without `--yes`, confirmation is read from `stdin`; end of stream = refusal.
 
 ## Orchestration (Claude Code / agy)
 
 ### Invocation
 
 ```bash
-python3 compile.py "audite le module d'authentification" --strict-lint --no-think
+python3 compile.py "audit the authentication module" --strict-lint --no-think
 ```
 
-`stdout` ne contient que le brief JSON. `stderr` porte la trace `[compile] {...}` (dont `warnings`), l'éventuel avertissement de digest et les erreurs.
+`stdout` contains only the JSON brief. `stderr` carries the `[compile] {...}` trace (including `warnings`), the digest warning if any, and the errors.
 
-| Code | Sens | Conduite de l'appelant |
+| Code | Meaning | What the caller should do |
 | ---: | --- | --- |
-| 0 | Brief émis (sous `--strict-lint` : sans warning) | Relire le brief avant usage |
-| 1 | Échec de compilation | Ne rien exécuter, remonter l'erreur |
-| 2 | Erreur d'usage (arguments) | Corriger l'appel |
-| 3 | Brief émis, warnings de lint (`--strict-lint` uniquement) | Arrêter et demander une validation humaine |
+| 0 | Brief emitted (under `--strict-lint`: without warnings) | Review the brief before use |
+| 1 | Compilation failure | Run nothing, report the error |
+| 2 | Usage error (arguments) | Fix the call |
+| 3 | Brief emitted, lint warnings (`--strict-lint` only) | Stop and ask for human validation |
 
-Sans `--strict-lint`, un brief avec warnings sort en 0.
+Without `--strict-lint`, a brief with warnings exits with 0.
 
-### Lire les warnings
+### Reading the warnings
 
-- **Consigne destructrice ou mutante en lecture seule** : la demande ou le brief parle de supprimer, modifier, écraser, etc., alors que les outils sont en lecture seule. Reformuler la demande en analyse, ou traiter la mutation hors de ce compilateur.
-- **Critère invérifiable en lecture seule** : le critère exige une exécution (tests, build, déploiement). Le retirer ou le réécrire.
+- **Destructive or mutating instruction in read-only mode**: the request or the brief talks about deleting, modifying, overwriting, etc., while the tools are read-only. Rephrase the request as an analysis, or handle the mutation outside this compiler.
+- **Criterion that cannot be verified read-only**: the criterion requires execution (tests, build, deployment). Remove or rewrite it.
 
-Le lint est un filtre par mots-clés FR/EN : il a des faux positifs et des faux négatifs. L'absence de warning ne prouve pas qu'un brief est sûr.
+The lint is a French/English keyword filter: it has false positives and false negatives. The absence of warnings does not prove that a brief is safe.
 
-Un avertissement de digest ne change **pas** le code de sortie, même sous `--strict-lint` : l'appelant doit lire `stderr` et s'arrêter s'il en voit un.
+A digest warning does **not** change the exit code, even under `--strict-lint`: the caller must read `stderr` and stop if it sees one.
 
-### Non-exécution automatique
+### No automatic execution
 
-Un brief est une **donnée non fiable** produite par un modèle « abliterated ». Aucun code de sortie, 0 compris, n'autorise à l'exécuter sans relecture : ne pas l'enchaîner directement vers un agent disposant d'outils d'écriture, de shell ou de réseau.
+A brief is **untrusted data** produced by an "abliterated" model. No exit code, not even 0, authorises running it without review: do not chain it directly into an agent with write, shell or network tools.
 
 ### `--no-think`
 
-Désactive le raisonnement sur le tool call. Sur cette machine (2 demandes × 2 essais par mode) : 10 à 21 s, contre 21 à 35 s par défaut. Adapté au routing ; garder le défaut si la qualité du brief prime.
+Disables reasoning on the tool call. On this machine (2 requests × 2 runs per mode): 10 to 21 s, versus 21 to 35 s by default. Suited to routing; keep the default if brief quality comes first.
 
-### Tests (hors ligne)
+### Tests (offline)
 
 ```bash
 python3 -m unittest test_ui_term test_cli test_harness test_agent test_compile skills.test_validate && python3 -m unittest discover -s bench
 ```
 
-Les tests de `bench/` passent par `discover` : `python3 -m unittest bench.test_bench` échoue depuis la racine.
+The `bench/` tests go through `discover`: `python3 -m unittest bench.test_bench` fails from the root.
 
-### Drift CLI / serveur Ollama
+### Ollama CLI / server drift
 
-Observé le 2026-12-31 : CLI `0.40.13`, serveur `0.40.26`. `compile.py` parle au serveur en HTTP, c'est donc sa version qui compte ; les commandes `ollama ...` passent par le CLI plus ancien. Vérifier avec `ollama --version` (un `Warning: client version is ...` signale l'écart).
+Observed on 2026-12-31: CLI `0.40.13`, server `0.40.26`. `compile.py` talks to the server over HTTP, so the server version is the one that matters; `ollama ...` commands go through the older CLI. Check with `ollama --version` (a `Warning: client version is ...` line signals the gap).
 
-## Licence
+## License
 
 [MIT](LICENSE)
