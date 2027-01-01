@@ -20,11 +20,13 @@ from typing import Any
 from unittest import mock
 
 import cli
+import tools_net
 import tools_ro
 import tools_rw
 import ui_term
 from test_agent import calls
 from test_compile import FakeOllama
+from test_tools_net import FakeSocket, PUBLIC_V4, _addrinfo, _http_response
 from test_ui_term import FakeTTY
 
 PATCH = ("ApplyPatch", {"path": "a.py", "old": "x = 1", "new": "x = 2"})
@@ -2160,6 +2162,250 @@ class TestLogoStartup(Base):
                     ])
                 self.assertEqual(code, 0)
                 self.assertNotIn("local agent", stdout.getvalue())
+
+
+class TestWebFetchIntegration(Base):
+    """Integration tests for opt-in WebFetch in the CLI (no real network or DNS)."""
+
+    def test_webfetch_refused_by_default_in_all_modes(self) -> None:
+        call = ("WebFetch", {"url": "http://example.com/"})
+        for flags in ((), ("--approval-mode", "workspace-write"), ("--approval-mode", "full-access")):
+            with self.subTest(flags=flags):
+                session = self.session(calls(call), {"content": "fin"}, flags=flags)
+                self.assertNotIn("WebFetch", session.tools())
+                with (
+                    mock.patch.object(tools_net.socket, "getaddrinfo") as dns,
+                    mock.patch.object(tools_net.socket, "create_connection") as conn,
+                ):
+                    self.assertEqual(self.turn(session)[0], "final")
+                dns.assert_not_called()
+                conn.assert_not_called()
+                tool_names = [t["function"]["name"] for t in self.fake.payloads[0]["tools"]]
+                self.assertNotIn("WebFetch", tool_names)
+                rec = [r for r in self.records() if r["tool_name"] == "WebFetch"][-1]
+                self.assertEqual(rec["status"], "blocked")
+                self.assertEqual(rec["error"], "WebFetch désactivé : option --allow-net absente.")
+                # Even if passed in allowed, pre_tool still denies without --allow-net
+                with self.assertRaisesRegex(tools_ro.ToolDenied, "option --allow-net absente"):
+                    session.pre_tool("WebFetch", {"url": "http://example.com/"}, ["WebFetch"])
+
+    def test_webfetch_present_in_read_only_without_prompt_and_subagent_never_gets_it(self) -> None:
+        sock = FakeSocket(_http_response(headers={"Content-Type": "text/plain"}, body=b"bonjour web"))
+        session = self.session(
+            calls(("WebFetch", {"url": "http://example.com/"})),
+            calls(("DelegateSubagent", {"task": "tente web", "max_steps": 2})),
+            calls(("WebFetch", {"url": "http://example.com/"})),
+            {"content": "sous-agent fini"},
+            {"content": "fin"},
+            flags=("--allow-net",),
+        )
+        self.assertIn("WebFetch", session.tools())
+        self.assertNotIn("WebFetch", cli.BASE_TOOLS)
+        self.assertNotIn("WebFetch", cli.SUBAGENT_TOOLS)
+        with (
+            mock.patch.object(tools_net.socket, "getaddrinfo", return_value=[_addrinfo(PUBLIC_V4)]),
+            mock.patch.object(tools_net.socket, "create_connection", return_value=sock),
+        ):
+            self.assertEqual(self.turn(session, answers=[])[0], "final")
+        main_tools = [t["function"]["name"] for t in self.fake.payloads[0]["tools"]]
+        sub_tools = [t["function"]["name"] for t in self.fake.payloads[2]["tools"]]
+        self.assertIn("WebFetch", main_tools)
+        self.assertNotIn("WebFetch", sub_tools)
+        self.assertIn("bonjour web", self.fake.payloads[1]["messages"][-1]["content"])
+        recs = [r for r in self.records() if r["tool_name"] == "WebFetch"]
+        self.assertEqual((recs[0]["status"], recs[0]["approved"]), ("ok", None))
+        self.assertEqual((recs[1]["status"], recs[1].get("subagent")), ("blocked", True))
+
+    def test_private_ip_and_allowlist_end_to_end(self) -> None:
+        # Private IP blocked with no connection attempt
+        s_priv = self.session(calls(("WebFetch", {"url": "http://example.com/"})), {"content": "fin"},
+                              flags=("--allow-net",))
+        with (
+            mock.patch.object(tools_net.socket, "getaddrinfo", return_value=[_addrinfo("127.0.0.1")]),
+            mock.patch.object(tools_net.socket, "create_connection") as conn,
+        ):
+            self.assertEqual(self.turn(s_priv)[0], "final")
+        conn.assert_not_called()
+        rec = [r for r in self.records() if r["tool_name"] == "WebFetch"][-1]
+        self.assertEqual(rec["status"], "blocked")
+        self.assertIn("127.0.0.1", rec["error"])
+
+        # Allowlist blocks other host and allows subdomain
+        sock = FakeSocket(_http_response(headers={"Content-Type": "text/plain"}, body=b"ok doc"))
+        s_allow = self.session(
+            calls(("WebFetch", {"url": "http://evil.org/"})),
+            calls(("WebFetch", {"url": "http://docs.example.com/page"})),
+            {"content": "fin"},
+            flags=("--allow-net", "--net-domains", "example.com"),
+        )
+        with (
+            mock.patch.object(tools_net.socket, "getaddrinfo", return_value=[_addrinfo(PUBLIC_V4)]),
+            mock.patch.object(tools_net.socket, "create_connection", return_value=sock),
+        ):
+            self.assertEqual(self.turn(s_allow)[0], "final")
+        recs = [r for r in self.records() if r["tool_name"] == "WebFetch"][-2:]
+        self.assertEqual(recs[0]["status"], "blocked")
+        self.assertIn("evil.org", recs[0]["error"])
+        self.assertEqual((recs[1]["status"], recs[1]["approved"]), ("ok", None))
+        self.assertIn("ok doc", self.fake.payloads[2]["messages"][-1]["content"])
+
+    def test_long_page_compressed_with_0600_archive_and_readable(self) -> None:
+        lines = [f"WEB_LINE_{i:03d}" for i in range(1, 201)]
+        lines[149] = "WEB_MID_MARKER_UNIQUE"
+        body = ("\n".join(lines) + "\n").encode("utf-8")
+        sock = FakeSocket(_http_response(headers={"Content-Type": "text/plain"}, body=body))
+        archive = self.log.with_suffix("") / "001-WebFetch.log"
+        session = self.session(
+            calls(("WebFetch", {"url": "http://example.com/long"})),
+            calls(("Read", {"path": str(archive), "offset": 151, "limit": 5})),
+            {"content": "fin"},
+            flags=("--allow-net",),
+        )
+        with (
+            mock.patch.object(tools_net.socket, "getaddrinfo", return_value=[_addrinfo(PUBLIC_V4)]),
+            mock.patch.object(tools_net.socket, "create_connection", return_value=sock),
+        ):
+            self.assertEqual(self.turn(session)[0], "final")
+        fetch_msg = self.fake.payloads[1]["messages"][-1]["content"]
+        self.assertIn("[compressé :", fetch_msg)
+        self.assertIn(str(archive), fetch_msg)
+        self.assertNotIn("WEB_MID_MARKER_UNIQUE", fetch_msg)
+        self.assertTrue(archive.exists())
+        self.assertEqual(stat.S_IMODE(archive.stat().st_mode), 0o600)
+        self.assertIn("WEB_MID_MARKER_UNIQUE", archive.read_text(encoding="utf-8"))
+        read_msg = self.fake.payloads[2]["messages"][-1]["content"]
+        self.assertIn("WEB_MID_MARKER_UNIQUE", read_msg)
+
+    def test_sentinels_from_page_error_and_redirect_absent_from_jsonl(self) -> None:
+        page_sentinel = "SENTINEL_PAGE_CONTENT_9911"
+        err_sentinel = "SENTINEL_ERROR_DETAIL_8822"
+        redir_blocked_sentinel = "SENTINEL_REDIRECT_BLOCKED_7733"
+        redir_ok_sentinel = "SENTINEL_REDIRECT_OK_6644"
+
+        # 1) Page sentinel
+        sock_page = FakeSocket(_http_response(headers={"Content-Type": "text/plain"}, body=page_sentinel.encode()))
+        s1 = self.session(calls(("WebFetch", {"url": "http://example.com/p"})), {"content": "fin"},
+                          flags=("--allow-net",))
+        with (
+            mock.patch.object(tools_net.socket, "getaddrinfo", return_value=[_addrinfo(PUBLIC_V4)]),
+            mock.patch.object(tools_net.socket, "create_connection", return_value=sock_page),
+        ):
+            self.assertEqual(self.turn(s1)[0], "final")
+
+        # 2) Error sentinel
+        s2 = self.session(calls(("WebFetch", {"url": "http://example.com/e"})), {"content": "fin"},
+                          flags=("--allow-net",))
+        with mock.patch.object(cli.tools_net, "web_fetch", side_effect=tools_ro.ToolError(err_sentinel)):
+            self.assertEqual(self.turn(s2)[0], "final")
+        self.assertIn(err_sentinel, self.fake.payloads[1]["messages"][-1]["content"])
+
+        # 3) Redirect Location sentinel (both blocked cross-host and followed same-host)
+        sock_redir_block = FakeSocket(_http_response(
+            status=302, reason="Found",
+            headers={"Location": f"http://other.example/{redir_blocked_sentinel}"},
+            body=b"",
+        ))
+        sock_redir_ok_1 = FakeSocket(_http_response(
+            status=302, reason="Found",
+            headers={"Location": f"/{redir_ok_sentinel}"},
+            body=b"",
+        ))
+        sock_redir_ok_2 = FakeSocket(_http_response(headers={"Content-Type": "text/plain"}, body=b"final body"))
+        s3 = self.session(
+            calls(("WebFetch", {"url": "http://example.com/r1"})),
+            calls(("WebFetch", {"url": "http://example.com/r2"})),
+            {"content": "fin"},
+            flags=("--allow-net",),
+        )
+        with (
+            mock.patch.object(tools_net.socket, "getaddrinfo", return_value=[_addrinfo(PUBLIC_V4)]),
+            mock.patch.object(
+                tools_net.socket, "create_connection",
+                side_effect=[sock_redir_block, sock_redir_ok_1, sock_redir_ok_2],
+            ),
+        ):
+            self.assertEqual(self.turn(s3)[0], "final")
+
+        raw_jsonl = self.log.read_text(encoding="utf-8")
+        for sentinel in (page_sentinel, err_sentinel, redir_blocked_sentinel, redir_ok_sentinel):
+            self.assertNotIn(sentinel, raw_jsonl)
+        err_rec = next(r for r in self.records() if r["tool_name"] == "WebFetch" and r["status"] == "error")
+        self.assertEqual(err_rec["error"], "WebFetch failed (details not logged)")
+
+    def test_system_prompt_default_unchanged_and_allow_net_variants(self) -> None:
+        self.assertEqual(
+            cli.READ_ONLY_RIGHTS,
+            "Lecture seule : aucune écriture, exécution ni requête réseau n'est possible.",
+        )
+        self.assertIn(cli.READ_ONLY_RIGHTS, cli.SUBAGENT_SYSTEM)
+
+        # Default read-only system prompt keeps READ_ONLY_RIGHTS byte-identical
+        s_default = self.session({"content": "ok"}, flags=())
+        self.turn(s_default)
+        default_sys = self.fake.payloads[0]["messages"][0]["content"]
+        self.assertIn(cli.READ_ONLY_RIGHTS, default_sys)
+
+        # --allow-net in read-only without allowlist
+        s_ro_net = self.session({"content": "ok"}, flags=("--allow-net",))
+        self.turn(s_ro_net)
+        ro_net_sys = self.fake.payloads[0]["messages"][0]["content"]
+        self.assertNotIn(cli.READ_ONLY_RIGHTS, ro_net_sys)
+        self.assertNotIn("ni requête réseau", ro_net_sys)
+        for phrase in ("WebFetch", "HTTP(S)", "tout hôte public", "seul accès réseau", "non vérifiée", "secret"):
+            self.assertIn(phrase, ro_net_sys)
+
+        # --allow-net in workspace-write with allowlist
+        s_rw_net = self.session(
+            {"content": "ok"},
+            flags=("--approval-mode", "workspace-write", "--allow-net", "--net-domains", "example.com,docs.org"),
+        )
+        self.turn(s_rw_net)
+        rw_net_sys = self.fake.payloads[0]["messages"][0]["content"]
+        self.assertIn("ApplyPatch", rw_net_sys)
+        self.assertIn("example.com, docs.org", rw_net_sys)
+        self.assertIn("seul accès réseau", rw_net_sys)
+        self.assertIn("non vérifiée", rw_net_sys)
+
+    def test_parser_errors_and_domain_parsing(self) -> None:
+        bad_argvs = (
+            ["--net-domains", "example.com"],
+            ["--net-domains", ""],
+            ["--allow-net", "--net-domains", ""],
+            ["--allow-net", "--net-domains", "https://example.com"],
+            ["--allow-net", "--net-domains", "*.example.com"],
+            ["--allow-net", "--net-domains", "127.0.0.1"],
+        )
+        for bad in bad_argvs:
+            with self.subTest(argv=bad), redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as stop:
+                cli.main(["--root", str(self.root), *bad])
+            self.assertEqual(stop.exception.code, 2)
+
+        with (
+            mock.patch("compile.chat", return_value={"content": "ok"}),
+            redirect_stdout(io.StringIO()),
+            redirect_stderr(io.StringIO()),
+        ):
+            code = cli.main([
+                "--root", str(self.root), "--allow-net",
+                "--net-domains", "Example.com,a.org", "--net-domains", "b.org",
+                "--prompt", "q", "--digest", "", "--log-dir", str(self.tmp / "logs-net"),
+            ])
+        self.assertEqual(code, 0)
+
+    def test_help_and_status_network_lines(self) -> None:
+        self.assertNotIn("WebFetch", ui_term.COMMANDS)
+        s_off = self.session(flags=())
+        help_out = self.command(s_off, "/help")
+        self.assertIn("Tools", help_out)
+        self.assertIn("WebFetch", help_out)
+        self.assertIn("disabled without --allow-net", help_out)
+        self.assertIn("network : disabled (--allow-net required)", self.command(s_off, "/status"))
+
+        s_any = self.session(flags=("--allow-net",))
+        self.assertIn("network : WebFetch, any public host", self.command(s_any, "/status"))
+
+        s_dom = self.session(flags=("--allow-net", "--net-domains", "example.com,docs.org", "--net-domains", "b.io"))
+        self.assertIn("network : WebFetch, example.com, docs.org, b.io", self.command(s_dom, "/status"))
 
 
 if __name__ == "__main__":
