@@ -476,6 +476,7 @@ def web_fetch(args: dict[str, Any], domains: tuple[str, ...] = ()) -> str:
                         raise ToolDenied("Redirection refusée : adresse IP non publique.") from None
                     raise
                 conn = _connect_validated(host, port, scheme, ips, deadline, timeout_s)
+                resp: http.client.HTTPResponse | None = None
                 try:
                     conn.request("GET", request_target, headers=_REQUEST_HEADERS)
                     resp = conn.getresponse()
@@ -498,6 +499,8 @@ def web_fetch(args: dict[str, Any], domains: tuple[str, ...] = ()) -> str:
                     raw = resp.read(MAX_BYTES + 1)
                 finally:
                     with suppress(OSError):
+                        if resp is not None:  # with "Connection: close", conn no longer owns the socket
+                            resp.close()
                         conn.close()
 
                 bytes_truncated = len(raw) > MAX_BYTES
