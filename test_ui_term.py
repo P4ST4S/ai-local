@@ -440,6 +440,11 @@ class TestRenderMarkdown(unittest.TestCase):
         self.assertEqual(ui_term.render_markdown(raw, color=False), raw)
         self.assertEqual(ui_term.render_markdown("", color=False), "")
 
+    def test_render_markdown_multi_backtick_code(self) -> None:
+        for raw in ("``a`b``", "**``a`b``**", "```a`b```x"):
+            with self.subTest(raw=raw):
+                self.assertIn("\033[36ma`b\033[39m", ui_term.render_markdown(raw, color=True))
+
     def test_inline_styles_and_no_reset_zero(self) -> None:
         self.assertEqual(ui_term.render_markdown("**gras**", color=True), "\033[1mgras\033[22m")
         self.assertEqual(ui_term.render_markdown("*italique*", color=True), "\033[3mitalique\033[23m")
@@ -550,7 +555,7 @@ class TestRenderMarkdown(unittest.TestCase):
         self.assertNotIn("\033[3m", rendered)
         self.assertEqual(
             ui_term.render_markdown("```inline```\n**gras**", color=True),
-            "``\033[36minline\033[39m``\n\033[1mgras\033[22m",
+            "\033[36minline\033[39m\n\033[1mgras\033[22m",
         )
 
     def test_preserves_lines_trailing_newline_and_is_linear(self) -> None:
@@ -598,7 +603,7 @@ class TestLogo(unittest.TestCase):
             "╭─┴─┴─┴─╮\n"
             "┤ ▄▀█ █ ├   ▄▀█ █ ▄▄ █   █▀█ █▀▀ ▄▀█ █\n"
             "┤ █▀█ █ ├   █▀█ █    █▄▄ █▄█ █▄▄ █▀█ █▄▄\n"
-            "╰─┬─┬─┬─╯   agent de code local · Ollama\n"
+            "╰─┬─┬─┬─╯   agent local\n"
             "  ╵ ╵ ╵",
         )
         clean = {k: v for k, v in os.environ.items() if k not in ("NO_COLOR", "TERM", "COLORTERM")}

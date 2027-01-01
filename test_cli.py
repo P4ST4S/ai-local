@@ -2159,7 +2159,7 @@ class TestLogoStartup(Base):
                         "--root", str(self.root), "--log-dir", str(self.tmp / f"logs-skip-{label}"), *flags,
                     ])
                 self.assertEqual(code, 0)
-                self.assertNotIn("agent de code local · Ollama", stdout.getvalue())
+                self.assertNotIn("agent local", stdout.getvalue())
 
 
 if __name__ == "__main__":

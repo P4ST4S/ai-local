@@ -43,7 +43,7 @@ LOGO = "\n".join((
     "╭─┴─┴─┴─╮",
     "┤ ▄▀█ █ ├   ▄▀█ █ ▄▄ █   █▀█ █▀▀ ▄▀█ █",
     "┤ █▀█ █ ├   █▀█ █    █▄▄ █▄█ █▄▄ █▀█ █▄▄",
-    "╰─┬─┬─┬─╯   agent de code local · Ollama",
+    "╰─┬─┬─┬─╯   agent local",
     "  ╵ ╵ ╵",
 ))
 _LOGO_RGB = ((0x7C, 0x3A, 0xED), (0xA8, 0x55, 0xF7), (0xC0, 0x84, 0xFC))
@@ -172,21 +172,24 @@ def _is_word_char(ch: str) -> bool:
     return ch.isalnum() or ch == "_"
 
 
+def _code_span(text: str, start: int) -> tuple[str | None, int]:
+    """Lit le code inline ouvert en ``start`` : (contenu, fin), ou (None, fin des backticks) si non fermé."""
+    body = start
+    while body < len(text) and text[body] == "`":
+        body += 1
+    marker = text[start:body]
+    end = text.find(marker, body)
+    return (None, body) if end == -1 else (text[body:end], end + len(marker))
+
+
 def _find_closing(text: str, start: int, marker: str) -> int:
     """Trouve le marqueur fermant valide sur la ligne en sautant le code inline."""
     n = len(text)
     mlen = len(marker)
-    no_backtick = False
     j = start
     while j <= n - mlen:
         if text[j] == "`":
-            if not no_backtick:
-                end = text.find("`", j + 1)
-                if end != -1:
-                    j = end + 1
-                    continue
-                no_backtick = True
-            j += 1
+            j = _code_span(text, j)[1]
             continue
         if text.startswith(marker, j) and j > start and not text[j - 1].isspace():
             if mlen == 2:
@@ -206,25 +209,13 @@ def _render_inline(text: str, *, in_bold: bool = False) -> str:
     n = len(text)
     out: list[str] = []
     failed: set[str] = set()
-    no_backtick = False
     i = 0
     while i < n:
         ch = text[i]
         if ch == "`":
-            if not no_backtick:
-                end = text.find("`", i + 1)
-                if end == -1:
-                    no_backtick = True
-                elif end == i + 1:
-                    out.append("``")
-                    i = end + 1
-                    continue
-                else:
-                    out.append(f"{_CODE}{text[i + 1 : end]}{_NO_CODE}")
-                    i = end + 1
-                    continue
-            out.append(ch)
-            i += 1
+            content, end = _code_span(text, i)
+            out.append(text[i:end] if content is None else f"{_CODE}{content}{_NO_CODE}")
+            i = end
             continue
         if ch == "*" and i + 1 < n and text[i + 1] == "*":
             if (
